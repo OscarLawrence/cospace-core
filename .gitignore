@@ -1,0 +1,4 @@
+node_modules/
+.cospace/
+.env
+.env.*

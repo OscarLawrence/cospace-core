@@ -1,0 +1,132 @@
+#!/usr/bin/env bun
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { discover } from './manifest';
+import { startNode } from './node';
+import { compose, startSpaces } from './runtime';
+import { digest, endpoint, home, init, load, nodeId, own, slug, token, writeState, type Publication } from './state';
+import { randomUUID } from 'node:crypto';
+
+const usage = `CoSpace
+  cospace node init | id | start [HOST] [PORT] | down
+  cospace space add NAME WORKSPACE | list
+  cospace space auth NAME | logs NAME | token NAME
+  cospace space page NAME SLUG TITLE < PAGE.md
+  cospace publish manager SPACE NAME
+  cospace publish service SPACE NAME URL
+  cospace publish asset SPACE NAME WORKSPACE_FILE
+  cospace publish remove SPACE NAME
+  cospace peer add NODE_ID URL | list | discover NODE_ID
+
+State lives in ~/.cospace (override with COSPACE_HOME). Restart the node to apply changes.`;
+
+async function main(args: string[]) {
+	const [group, action, ...values] = args;
+	const [one, two, three] = values;
+	const dir = home();
+	if (!group || ['--help', '-h', 'help'].includes(group)) { console.log(usage); return; }
+	if (group === 'node' && action === 'init' && !values.length) { console.log(init(dir)); return; }
+	const state = load(dir);
+	const save = () => writeState(dir, 'node.json', state);
+	const requireSpace = (name: string | undefined) => {
+		const key = slug(name);
+		const space = own(state.spaces, key);
+		if (!space) throw new Error(`Unknown space: ${key}`);
+		return space;
+	};
+	if (group === 'node' && action === 'id' && !values.length) { console.log(nodeId(state.publicKey)); return; }
+	if (group === 'node' && action === 'start' && values.length <= 2) {
+		const port = Number(two ?? 7432);
+		if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
+		const backends = await startSpaces(dir, state);
+		const server = startNode(dir, state, backends, one ?? '127.0.0.1', port);
+		console.log(`CoSpace node ${nodeId(state.publicKey)} listening at ${server.url}`);
+		const close = () => { void server.stop(true); };
+		process.once('SIGINT', close);
+		process.once('SIGTERM', close);
+		return;
+	}
+	if (group === 'node' && action === 'down' && !values.length) {
+		if (await Bun.file(join(dir, 'compose.json')).exists()) compose(dir, state, ['down']);
+		return;
+	}
+	if (group === 'space' && action === 'add' && values.length === 2) {
+		const name = slug(one);
+		if (own(state.spaces, name)) throw new Error(`Space already registered: ${name}`);
+		const workspace = realpathSync(two!);
+		if (!statSync(join(workspace, '.space', 'space.yaml'), { throwIfNoEntry: false })?.isFile()) throw new Error('Workspace needs a .space/space.yaml');
+		if (Object.values(state.spaces).some(space => space.workspace === workspace ||
+			workspace.startsWith(space.workspace + sep) || space.workspace.startsWith(workspace + sep))) throw new Error('Spaces must use separate, non-overlapping workspaces');
+		const stateRoot = realpathSync(dir);
+		const relState = relative(workspace, stateRoot);
+		if (!isAbsolute(relState) && relState !== '..' && !relState.startsWith('..' + sep)) throw new Error('The workspace must not contain node state');
+		state.spaces[name] = { id: randomUUID(), workspace, kbPassword: token(), token: token(), publications: {} };
+		save();
+		console.log(`${name} ${state.spaces[name]!.id}`);
+		return;
+	}
+	if (group === 'space' && action === 'list' && !values.length) {
+		for (const [name, { id, workspace }] of Object.entries(state.spaces)) console.log(`${name} ${id} ${workspace}`);
+		return;
+	}
+	if (group === 'space' && action === 'page' && values.length === 3) {
+		requireSpace(one);
+		compose(dir, state, ['exec', '-T', `kb-${one}`, 'bun', '/opt/kb/server.ts', 'put', slug(two), three!]);
+		return;
+	}
+	if (group === 'space' && values.length === 1 && ['token', 'auth', 'logs'].includes(action ?? '')) {
+		const space = requireSpace(one);
+		if (action === 'token') console.log(space.token);
+		if (action === 'auth') compose(dir, state, ['exec', `mas-${one}`, 'opencode', 'auth', 'login']);
+		if (action === 'logs') compose(dir, state, ['logs', `mas-${one}`, `kb-${one}`, `terminus-${one}`]);
+		return;
+	}
+	if (group === 'publish') {
+		const space = requireSpace(one);
+		const name = slug(two);
+		let publication: Publication;
+		if (action === 'remove' && values.length === 2) { delete space.publications[name]; save(); return; }
+		if (action === 'manager' && values.length === 2) publication = { kind: 'manager' };
+		else if (action === 'service' && values.length === 3) publication = { kind: 'service', url: endpoint(three).href };
+		else if (action === 'asset' && values.length === 3) {
+			const path = realpathSync(resolve(space.workspace, three!));
+			if (!path.startsWith(space.workspace + sep)) throw new Error('Asset must be inside the workspace');
+			const stat = statSync(path);
+			if (!stat.isFile() || stat.size > 32 * 1024 * 1024) throw new Error('Expected a file up to 32 MiB');
+			const bytes = readFileSync(path);
+			const sha256 = digest(bytes);
+			const assets = join(dir, 'assets');
+			mkdirSync(assets, { recursive: true, mode: 0o700 });
+			try { writeFileSync(join(assets, sha256), bytes, { mode: 0o600, flag: 'wx' }); }
+			catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+			publication = { kind: 'asset', filename: basename(path), sha256 };
+		} else throw new Error(usage);
+		space.publications[name] = publication;
+		save();
+		return;
+	}
+	if (group === 'peer' && action === 'list' && !values.length) {
+		for (const [id, url] of Object.entries(state.peers)) console.log(`${id} ${url}`);
+		return;
+	}
+	if (group === 'peer' && action === 'add' && values.length === 2 && /^[a-f0-9]{64}$/.test(one!)) {
+		const url = endpoint(two).origin;
+		await discover(url, one!);
+		const current = load(dir);
+		current.peers[one!] = url;
+		writeState(dir, 'node.json', current);
+		return;
+	}
+	if (group === 'peer' && action === 'discover' && values.length === 1) {
+		const url = own(state.peers, one!);
+		if (!url) throw new Error('Unknown peer');
+		console.log(JSON.stringify(await discover(url, one!), null, 2));
+		return;
+	}
+	throw new Error(usage);
+}
+
+if (import.meta.main) {
+	try { await main(Bun.argv.slice(2)); }
+	catch (error) { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; }
+}
