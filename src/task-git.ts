@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { capabilityLimit, capabilityPath } from './capabilities';
+import { patchPath } from './task-authority';
 
 const component = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const mainBranch = 'refs/heads/main';
@@ -236,46 +237,73 @@ export class TaskGit {
 
 	async editDocumentation(taskId: string, base: string, path: string, before: string, after: string) {
 		if (!documentationPaths.has(path)) throw new Error('Markdown path is not approved');
+		return this.patchFile(taskId, base, path, before, after, 'docs@cospace.local');
+	}
+
+	private patchFileAt(root: string, path: string) {
+		let parent = root;
+		for (const part of path.split('/').slice(0, -1)) {
+			parent = join(parent, part);
+			if (!lstatSync(parent).isDirectory() || lstatSync(join(parent, '.git'), { throwIfNoEntry: false })) {
+				throw new Error('Patch path crosses a symlink or nested checkout');
+			}
+		}
+		const file = join(root, path);
+		const stat = lstatSync(file);
+		if (!stat.isFile() || stat.nlink !== 1 || stat.size > markdownLimit) {
+			throw new Error('Expected a bounded, regular text file (regular Markdown file for docs edits)');
+		}
+		return file;
+	}
+
+	checkPatchTarget(path: string, base?: string) {
+		if (!patchPath(path)) throw new Error('Invalid patch path');
+		this.patchFileAt(this.root, path);
+		if (base !== undefined) {
+			const entry = git(this.root, ['ls-tree', '-z', this.commit(base), '--', path]);
+			const match = /^100644 blob ([0-9a-f]+)\t[^\0]+\0$/.exec(entry);
+			if (!match || Number(git(this.root, ['cat-file', '-s', match[1]!])) > markdownLimit) {
+				throw new Error('Patch requires a tracked regular file at the task base');
+			}
+		}
+	}
+
+	async patchFile(taskId: string, base: string, path: string, before: string, after: string, email = 'patch@cospace.local') {
 		const { task, pin } = this.readyTask(taskId);
-		if (pin.base !== base) throw new Error('Documentation edit must use the provisioned Git base');
+		if (pin.base !== base) throw new Error('Patch must use the provisioned Git base');
 		return taskLock(join(task.dir, 'lock'), () => {
 			const head = this.worktreeHead(task);
-			let parent = task.path;
-			const parts = path.split('/');
-			for (const part of parts.slice(0, -1)) {
-				parent = join(parent, part);
-				if (!lstatSync(parent).isDirectory() || lstatSync(join(parent, '.git'), { throwIfNoEntry: false })) {
-					throw new Error('Documentation path crosses a symlink or nested checkout');
-				}
-			}
-			const file = join(task.path, path);
-			const stat = lstatSync(file);
-			if (!stat.isFile() || stat.nlink !== 1 || stat.size > markdownLimit) throw new Error('Expected a bounded, regular Markdown file');
+			this.checkPatchTarget(path, base);
+			const file = this.patchFileAt(task.path, path);
 			const status = git(task.path, ['-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
 			if (status || /(?:^|\0)[a-zS] /.test(git(task.path, ['ls-files', '-v', '-z']))) {
-				throw new Error('Documentation task worktree and index must be clean');
+				throw new Error('Patch task worktree and index must be clean');
 			}
 			const entry = git(this.root, ['ls-tree', '-z', base, '--', path]);
 			const match = /^100644 blob ([0-9a-f]+)\t[^\0]+\0$/.exec(entry);
 			if (!match || Number(git(this.root, ['cat-file', '-s', match[1]!])) > markdownLimit) {
-				throw new Error('Documentation must be a tracked regular Markdown file at the task base');
+				throw new Error('Patch requires a tracked regular file at the task base');
 			}
 			const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-			const original = decoder.decode(run(this.root, ['cat-file', 'blob', match[1]!]).bytes);
+			const blob = run(this.root, ['cat-file', 'blob', match[1]!]);
+			if (blob.code !== 0) throw new Error('Could not read the file at the task base');
+			const original = decoder.decode(blob.bytes);
 			const offset = original.indexOf(before);
 			if (!before || offset < 0 || original.indexOf(before, offset + 1) !== -1) throw new Error('Expected exactly one match in the task base');
 			const updated = original.slice(0, offset) + after + original.slice(offset + before.length);
-			if (updated === original || updated.includes('\0') || Buffer.byteLength(updated) > markdownLimit) throw new Error('Invalid Markdown replacement');
+			if (updated === original || original.includes('\0') || updated.includes('\0') || !updated.isWellFormed() ||
+				Buffer.byteLength(updated) > markdownLimit) throw new Error('Invalid text replacement');
 			const working = decoder.decode(readFileSync(file));
 			if (head !== base) {
 				if (working === updated && git(this.root, ['rev-list', '--parents', '-1', head]) === `${head} ${base}` &&
-					git(this.root, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', base, head]) === `${path}\0` &&
+					git(this.root, ['diff-tree', '--no-commit-id', '--name-only', '--no-renames', '--ignore-submodules=none',
+						'-r', '-z', base, head]) === `${path}\0` &&
 					git(this.root, ['ls-tree', '-z', head, '--', path]) ===
 						`100644 blob ${git(this.root, ['hash-object', '--stdin'], updated)}\t${path}\0`) return head;
-				throw new Error('Documentation editing requires a fresh task or an exact retry');
+				throw new Error('Patching requires a fresh task or an exact retry');
 			}
-			if (working !== original) throw new Error('Worktree Markdown does not match the task base');
-			const commit = this.fileCommit(base, path, updated, `Update ${path}`, 'docs@cospace.local');
+			if (working !== original) throw new Error('Worktree file does not match the task base');
+			const commit = this.fileCommit(base, path, updated, `Update ${path}`, email);
 			git(task.path, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--no-squash', '--no-stat', commit]);
 			this.verify(taskId, base, commit);
 			return commit;

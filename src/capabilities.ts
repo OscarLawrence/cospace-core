@@ -3,6 +3,7 @@ import { readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { readCopackInventory } from './copack-inventory';
 import { readCopackManifest } from './copack';
+import type { Decision } from './task-authority';
 
 export const capabilityPath = 'copack-inspect.capability.json';
 export const capabilityLimit = 4096;
@@ -32,7 +33,8 @@ export function verifyDraft(bytes: string, pin: string) {
 	return sha(bytes);
 }
 
-type Provenance = { taskId: string; candidateId: string; git: string; kb: string; descriptorSha256: string; implementationSha256: string };
+type Provenance = { taskId: string; candidateId: string; git: string; kb: string; descriptorSha256: string; implementationSha256: string;
+	authorization?: Decision };
 type Activation = Provenance & { version: 1; id: string; generation: string };
 
 // Directory is mounted only in the task controller from operator-owned node state.

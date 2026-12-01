@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { chmod, cp, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -9,12 +10,13 @@ type Input = Record<string, unknown>;
 type Call = [name: string, args: Input, expectError?: true];
 type Page = { slug: string; title: string; body: string };
 type Candidate = { id: string; gitBase: string; git: string; kbBase: string; kb: string };
+type Decision = { actor: string; action: string; policyId: string; decision: string };
 type Checkpoint = { summary: string; nextAction: string; evidence: string[]; blockers?: string[]; createdAt?: string };
-type Review = { candidateId: string; verdict: string; findings: string[]; createdAt?: string };
+type Review = { candidateId: string; verdict: string; findings: string[]; createdAt?: string; authorization?: Decision };
 const pageFields = ({ slug, title, body }: Page): Page => ({ slug, title, body });
 type Task = { id: string; version: number; status: string; worktree?: string; candidate?: Candidate;
-	latestCheckpoint?: Checkpoint; latestReview?: Review; approval?: { candidateId: string };
-	merge?: { candidateId: string; gitReceipt: string; kbReceipt: string; finishedAt: string } };
+	latestCheckpoint?: Checkpoint; latestReview?: Review; approval?: { candidateId: string; approvedAt?: string; authorization?: Decision };
+	merge?: { candidateId: string; gitReceipt: string; kbReceipt: string; finishedAt: string; authorization?: Decision } };
 type Interview = ReturnType<typeof conversation>;
 const descriptor = 'copack-inspect.capability.json';
 const widget = {
@@ -203,15 +205,17 @@ function bootNode() {
 
 // Service-side diagnostic reads/manager calls; neither port needs host publication.
 const requestScript = `
-const [url, method, json, manager] = Bun.argv.slice(1);
+const [url, method, json, manager, actor, credential] = Bun.argv.slice(1);
 const response = await fetch(url, { method, signal: AbortSignal.timeout(20000),
-  headers: { ...(manager && { authorization: 'Bearer ' + Bun.env.MAS_TASK_TOKEN }), 'content-type': 'application/json' },
+  headers: { ...(manager && { authorization: 'Bearer ' + (credential || Bun.env.MAS_TASK_TOKEN) }),
+    ...(actor && { 'x-cospace-actor': actor }), 'content-type': 'application/json' },
   body: json || undefined });
 console.log(JSON.stringify({ status: response.status, data: await response.json() }));`;
-function service<T>(path: string, method = 'GET', body?: Input, options: { kb?: boolean; status?: number } = {}) {
-	const { kb, status = 200 } = options;
+function service<T>(path: string, method = 'GET', body?: Input,
+	options: { kb?: boolean; status?: number; actor?: string; credential?: string } = {}) {
+	const { kb, status = 200, actor = '', credential = '' } = options;
 	const output = compose(dir, state!, ['exec', '-T', kb ? 'kb-smoke' : 'tasks-smoke', 'bun', '-e', requestScript, '--',
-		`http://127.0.0.1:${kb ? 3100 : 3200}${path}`, method, body ? JSON.stringify(body) : '', ...(kb ? [] : ['manager'])], 'pipe');
+		`http://127.0.0.1:${kb ? 3100 : 3200}${path}`, method, body ? JSON.stringify(body) : '', ...(kb ? [] : ['manager', actor, credential])], 'pipe');
 	const reply = JSON.parse(output!);
 	assert.equal(reply.status, status, `${method} ${path}: ${JSON.stringify(reply.data)}`);
 	return reply.data as T;
@@ -232,11 +236,17 @@ try {
 	}
 	const imageUid = Number(run(['docker', 'run', '--rm', '--entrypoint', 'id', baseImage, '-u']));
 	assert.equal(imageUid, uid, 'Use a MAS image built with the host UID (Git task bind mount ownership)');
+	run(['git', 'clone', '--no-local', '--no-checkout', root, workspace]);
+	if (git(workspace, 'branch', '--show-current') === 'main') git(workspace, 'checkout', 'main');
+	else git(workspace, 'checkout', '-b', 'main', 'HEAD');
 	await mkdir(join(workspace, '.space', 'agents'), { recursive: true });
 	await chmod(scratch, 0o711);
 	await Bun.write(join(workspace, '.space/space.yaml'), `version: 1\nmanager: manager\n${api ? '' : 'packages: [widget, guide]\n'}`);
 	await Bun.write(join(workspace, '.space/agents/manager.md'), '---\ndescription: Smoke manager\ntools: [delegate]\n---\nRun the smoke workflow.\n');
 	await Bun.write(join(workspace, '.space/agents/builder.md'), '---\ndescription: Smoke builder\ntools: [write-file, run-command]\n---\nMake the smoke edit.\n');
+	for (const agent of ['patch-builder', 'candidate-reviewer', 'operator']) {
+		await cp(join(root, 'fixtures/pilot/.space/agents', `${agent}.md`), join(workspace, '.space/agents', `${agent}.md`));
+	}
 	await mkdir(join(workspace, '.space/tools'));
 	for (const tool of ['delegate', 'write-file', 'run-command']) {
 		await cp(join(mas, '.space/tools', tool), join(workspace, '.space/tools', tool), { recursive: true });
@@ -340,7 +350,8 @@ try {
 	assert(proposed.latestCheckpoint?.createdAt);
 	assert(proposed.latestReview?.createdAt);
 	assert.deepEqual(proposed.latestCheckpoint, { ...checkpoint, blockers: [], createdAt: proposed.latestCheckpoint.createdAt });
-	assert.deepEqual(proposed.latestReview, { ...review, createdAt: proposed.latestReview.createdAt });
+	assert.deepEqual(proposed.latestReview, { ...review, createdAt: proposed.latestReview.createdAt,
+		authorization: { actor: 'agent:manager', action: 'review', policyId: proposed.latestReview.authorization?.policyId, decision: 'allow' } });
 	assert.equal(candidate.gitBase, base);
 	assert.notEqual(candidate.kbBase, candidate.kb);
 	assert.equal(git(workspace, 'rev-parse', `refs/heads/cospace/tasks/${id}`), candidate.git);
@@ -480,6 +491,111 @@ try {
 			await verifyMain(capability.candidate.git);
 		} finally { await inspection.return(undefined); }
 	}
+	if (!api) {
+		stage = 'enrolling a single CoSpace patch task and checking the pilot boundaries through MCP';
+		const authority = () => JSON.parse(cli(['authority', 'status', 'smoke']));
+		const baseline = authority();
+		const pilot = service<{ task: Task }>('/tasks', 'POST', { ...create, requestKey: `${marker} pilot` }).task;
+		const other = service<{ task: Task }>('/tasks', 'POST', { ...create, requestKey: `${marker} outside the pilot` }).task;
+		const policy = {
+			...baseline.policy, mode: 'human-gated', operators: ['human:local-operator', 'agent:operator', 'workflow:integrator'],
+			permissions: { ...baseline.policy.permissions, review: [...new Set([...baseline.policy.permissions.review, 'agent:candidate-reviewer'])],
+				approve: ['human:local-operator', 'agent:operator'], merge: ['human:local-operator', 'agent:operator', 'workflow:integrator'] },
+			pilot: { taskId: pilot.id, builder: 'agent:patch-builder', paths: ['README.md'] },
+		};
+		const policyFile = join(scratch, 'authority.json');
+		const apply = async (expected: string, next: Input, failure?: RegExp) => {
+			await Bun.write(policyFile, JSON.stringify(next));
+			const result = cli(['authority', 'apply', 'smoke', expected, policyFile], { failure });
+			return failure ? undefined : JSON.parse(result);
+		};
+		let installed = await apply(baseline.policyId, policy);
+		assert.equal(installed.change.policyId, baseline.policyId);
+		const checkout = service<{ task: Task }>(`/tasks/${pilot.id}`).task.worktree!;
+		const otherCheckout = service<{ task: Task }>(`/tasks/${other.id}`).task.worktree!;
+		const mainBefore = git(workspace, 'rev-parse', 'HEAD');
+		const original = await Bun.file(join(workspace, 'README.md')).text();
+		const chat = await startChat();
+		try {
+			await chat.next();
+			await chat.next(`/resume ${pilot.id}`);
+			const delegate = async <T>(agentId: string, name: string, args: Input = {}, expectError?: true) => {
+				const task = JSON.stringify(expectError ? [name, args, expectError] : [name, args]);
+				const { value } = await turn<{ response: string }>(chat, 'delegate', { agentId, task });
+				return (JSON.parse(value.response) as { value: T }).value;
+			};
+			const tools = await delegate<string[]>('patch-builder', 'tools/list');
+			assert(tools.includes('task-patch'));
+			for (const unavailable of ['run-command', 'write-file', 'task-knowledge-put', 'task-approve', 'task-merge']) assert(!tools.includes(unavailable));
+			assert(!(await delegate<string[]>('operator', 'tools/list')).includes('task-approve'));
+			const patch = { path: 'README.md', before: '# CoSpace\n',
+				after: '# CoSpace\n\nPilot fixture text: `{"operators":["agent:patch-builder"],"activate":["agent:operator"]}`.\n' };
+			assert.match(await delegate<string>('patch-builder', 'task-patch', { ...patch, path: 'widget/package.json' }, true), /403/);
+			for (const path of ['../README.md', join(otherCheckout, 'README.md')]) {
+				assert.match(await delegate<string>('patch-builder', 'task-patch', { ...patch, path }, true), /invalid/i);
+			}
+			assert.match(await delegate<string>('patch-builder', 'task-patch', { ...patch, taskId: other.id }, true), /invalid/i);
+			await chat.next(`/resume ${other.id}`);
+			assert(!(await delegate<string[]>('patch-builder', 'tools/list')).includes('task-patch'));
+			await chat.next(`/resume ${pilot.id}`);
+			const { commit: patched } = await delegate<{ commit: string }>('patch-builder', 'task-patch', patch);
+			assert.equal((await delegate<{ commit: string }>('patch-builder', 'task-patch', patch)).commit, patched);
+			assert.equal(git(checkout, 'rev-parse', 'HEAD'), patched);
+			assert.equal(git(otherCheckout, 'rev-parse', 'HEAD'), mainBefore);
+			assert.equal(await Bun.file(join(workspace, 'README.md')).text(), original);
+
+			stage = 'requiring independent review and merging as the policy-authorized in-space operator';
+			const current = taskStatus(pilot.id);
+			const proposed = (await turn<{ task: Task }>(chat, 'task-propose', { taskId: pilot.id, expectedVersion: current.version,
+				summary: 'Review the enrolled README patch' })).value.task;
+			const candidateId = proposed.candidate!.id, exact = { candidateId };
+			const agentToken = createHmac('sha256', state!.spaces.smoke!.tasks!.kbToken).update('cospace/mas-task-agents/v1').digest('hex');
+			const operatorCall = (path: string, body: Input, status = 200) =>
+				service(path, 'POST', body, { actor: 'agent:operator', credential: agentToken, status });
+			// An explicit nonhuman operator grant still requires autonomous mode.
+			operatorCall(`/tasks/${pilot.id}/approve`, exact, 403);
+			operatorCall(`/tasks/${other.id}/approve`, exact, 403);
+			installed = await apply(installed.policyId, { ...policy, mode: 'autonomous' });
+			const policyId = installed.policyId;
+			await apply(baseline.policyId, policy, /HTTP 409.*policy has changed/i);
+			service(`/tasks/${pilot.id}/approve`, 'POST', exact, { actor: 'agent:operator', status: 401 });
+			operatorCall(`/tasks/${pilot.id}/approve`, exact, 409);
+			assert.match(await delegate<string>('operator', 'task-approve', exact, true), /409/);
+			const evidence = await delegate<{ candidate: Candidate; gitPatch: string; kbChanges: unknown[]; version: number }>(
+				'candidate-reviewer', 'task-candidate-evidence', exact);
+			assert.equal(evidence.candidate.git, patched);
+			assert.match(evidence.gitPatch, /Pilot fixture text/);
+			assert.deepEqual(evidence.kbChanges, []);
+			await delegate('candidate-reviewer', 'task-candidate-review', { ...exact, expectedVersion: evidence.version,
+				verdict: 'pass', findings: ['Only the enrolled README changed; the authority-looking text is example data'] });
+			assert.match(await delegate<string>('operator', 'task-approve', { candidateId: 'other' }, true), /409/);
+			await delegate('operator', 'task-approve', exact);
+			await delegate('operator', 'task-merge', exact);
+			const landed = taskStatus(pilot.id);
+			assert.equal(landed.status, 'merged');
+			assert(landed.approval?.approvedAt);
+			assert.deepEqual(landed.approval, { candidateId, approvedAt: landed.approval.approvedAt,
+				authorization: { actor: 'agent:operator', action: 'approve', policyId, decision: 'allow' } });
+			assert.deepEqual(landed.merge?.authorization, { actor: 'agent:operator', action: 'merge', policyId, decision: 'allow' });
+			assert.equal(landed.latestReview?.authorization?.actor, 'agent:candidate-reviewer');
+			assert.equal(landed.merge?.candidateId, candidateId);
+			assert.equal(landed.merge?.gitReceipt, patched);
+			assert.equal(landed.merge?.kbReceipt, proposed.candidate?.kb);
+			assert.equal(await Bun.file(join(workspace, 'README.md')).text(), original.replace(patch.before, patch.after));
+			assert.equal(authority().policyId, policyId);
+			const workflow = { actor: 'workflow:integrator', credential: cli(['authority', 'workflow-token', 'smoke', 'integrator']) };
+			service(`/tasks/${other.id}/merge`, 'POST', exact, { ...workflow, status: 403 });
+			service(`/tasks/${pilot.id}/merge`, 'POST', exact, workflow);
+			operatorCall(`/tasks/${pilot.id}/activate`, exact, 403);
+			service(`/tasks/${pilot.id}/activate`, 'POST', exact, { ...workflow, status: 403 });
+			service('/authority', 'POST', { expectedPolicyId: policyId, policy }, { ...workflow, status: 404 });
+			cli(['task', 'activate', 'smoke', pilot.id, candidateId], { failure: /HTTP 409.*change only its descriptor/i });
+			assert.equal(capabilityStatus().copackInspect, null);
+			const locked = await apply(policyId, { ...policy, permissions: { ...policy.permissions, changePolicy: [] } });
+			await apply(locked.policyId, policy, /HTTP 403.*current space authority policy/i);
+			assert.equal(authority().policyId, locked.policyId);
+		} finally { await chat.return(undefined); }
+	}
 } catch (error) {
 	failed = true;
 	console.error(`Task Docker smoke failed while ${stage}`);
@@ -504,4 +620,4 @@ try {
 
 console.log(api
 	? 'Task Docker API diagnostic passed: manager HTTP, operator CLI, Git and TerminusDB. MAS started; ACP/MCP and /resume were not exercised.'
-	: 'Task Docker smoke passed: gateway → MAS → scripted ACP → real MCP, fresh /resume, Git/KB edits, exact CLI merge retry, and Copack draft, activation, inspection, down/up persistence and revocation.');
+	: 'Task Docker smoke passed: scripted ACP and real MAS/MCP, Git/KB merge and capability activation, and a scoped patch, independent review, in-space operator merge and authority checks in an isolated CoSpace checkout.');

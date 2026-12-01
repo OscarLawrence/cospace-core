@@ -9,6 +9,7 @@ import { startNode } from './node';
 import { compose, operateTask, startSpaces } from './runtime';
 import { digest, endpoint, home, init, load, nodeId, own, requireTaskWorkspace, slug, token, writeState, type Publication } from './state';
 import { randomUUID } from 'node:crypto';
+import { workflowToken } from './task-authority';
 
 const usage = `CoSpace
   cospace node init | id | start [HOST] [PORT] | down
@@ -19,6 +20,7 @@ const usage = `CoSpace
   cospace space collaborator add SPACE NAME | list SPACE | revoke SPACE NAME
   cospace task status SPACE [TASK] | review SPACE TASK
   cospace task approve SPACE TASK CANDIDATE | merge SPACE TASK CANDIDATE | activate SPACE TASK CANDIDATE
+  cospace authority status SPACE | apply SPACE CURRENT_POLICY_ID POLICY.json | workflow-token SPACE WORKFLOW
   cospace capability status SPACE | disable SPACE
   cospace copack list SPACE | release SPACE ARTIFACT
   cospace publish manager SPACE NAME
@@ -147,6 +149,25 @@ async function main(args: string[]) {
 		if (action === 'status') operateTask(dir, state, one!, '/capabilities');
 		else operateTask(dir, state, one!, '/capabilities/disable', undefined, 'POST');
 		return;
+	}
+	if (group === 'authority') {
+		const tasks = requireSpace(one).tasks;
+		if (!tasks) throw new Error(`Tasks are not enabled for ${one}`);
+		if (action === 'status' && values.length === 1) {
+			operateTask(dir, state, one!, '/authority');
+			return;
+		}
+		if (action === 'apply' && values.length === 3 && /^[a-f0-9]{64}$/.test(two!)) {
+			const file = Bun.file(three!);
+			if (file.size > 16 * 1024) throw new Error('Authority policy is oversized');
+			const policy = await file.json();
+			operateTask(dir, state, one!, '/authority', JSON.stringify({ expectedPolicyId: two, policy }));
+			return;
+		}
+		if (action === 'workflow-token' && values.length === 2) {
+			console.log(workflowToken(tasks.kbToken, slug(two)));
+			return;
+		}
 	}
 	if (group === 'copack' && action === 'release' && values.length === 2) {
 		console.log(await createCopackRelease(dir, requireSpace(one), two!));

@@ -1,0 +1,5 @@
+{
+  "kind": "builtin",
+  "handler": "delegate",
+  "description": "Delegate work to a named specialist in the selected task."
+}

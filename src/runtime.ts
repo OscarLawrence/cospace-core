@@ -24,6 +24,7 @@ export function composeConfig(state: State, dir?: string) {
 		const storage = `${scope}-kb`, home = `${scope}-home`, modules = `${scope}-modules`;
 		const taskService = `tasks-${name}`, taskUrl = `http://${taskService}:3200`;
 		const { tasks } = space, workspace = composeLiteral(space.workspace);
+		const agentToken = tasks && createHmac('sha256', tasks.kbToken).update('cospace/mas-task-agents/v1').digest('hex');
 		const capabilityMount = tasks && dir ? bind(composeLiteral(capabilityDir(dir, space.id)), '/var/lib/cospace-capabilities', false) : undefined;
 		const masImage = Bun.env.COSPACE_MAS_IMAGE ? { image: Bun.env.COSPACE_MAS_IMAGE } : {
 			image: `cospace-mas-runtime:${process.getuid?.() || 1000}-${process.getgid?.() || 1000}`,
@@ -60,7 +61,8 @@ export function composeConfig(state: State, dir?: string) {
 		if (tasks) services[taskService] = {
 			...masImage, init: true, working_dir: workspace,
 			command: ['bun', '/opt/cospace/src/task-server.ts'],
-			environment: { TERMINUS_KB_URL: `http://${kb}:3100`, KB_TASK_TOKEN: tasks.kbToken, MAS_TASK_TOKEN: tasks.masToken, TASK_WORKSPACE: workspace,
+			environment: { TERMINUS_KB_URL: `http://${kb}:3100`, KB_TASK_TOKEN: tasks.kbToken, MAS_TASK_TOKEN: tasks.masToken,
+				MAS_TASK_AGENT_TOKEN: agentToken, TASK_WORKSPACE: workspace,
 				...(capabilityMount && { TASK_CAPABILITY_DIR: capabilityMount.target }) },
 			volumes: [bind(composeLiteral(join(root, 'cospace')), '/opt/cospace'), bind(workspace, workspace, false), ...(capabilityMount ? [capabilityMount] : [])],
 			expose: ['3200'], networks: [scope], depends_on: healthyKb, healthcheck: health(`${taskUrl}/health`),
@@ -71,7 +73,7 @@ export function composeConfig(state: State, dir?: string) {
 			command: ['sh', '-ec', tasks ? `(cd /workspace && ${masSetup}) && exec bun /workspace/src/server.ts`
 				: `${masSetup} && cd /space && exec bun /workspace/src/server.ts`],
 			environment: { MAS_HOST: '0.0.0.0', MAS_PORT: '3000', MAS_KB_URL: `http://${kb}:3100`,
-				...(tasks && { MAS_TASK_URL: taskUrl, MAS_TASK_TOKEN: tasks.masToken }) },
+				...(tasks && { MAS_TASK_URL: taskUrl, MAS_TASK_TOKEN: tasks.masToken, MAS_TASK_AGENT_TOKEN: agentToken }) },
 			volumes: [bind(masRoot(), '/opt/mas'), bind(workspace, tasks ? workspace : '/space', false),
 				`${modules}:/workspace/node_modules`, `${home}:/home/dev`],
 			ports: ['127.0.0.1::3000'], networks: [scope],
@@ -91,11 +93,11 @@ export function compose(dir: string, state: State, args: string[], io: 'inherit'
 
 // Keep code and destination static. Identifiers are passed as argv, never as shell or JS source.
 const taskOperator = `
-const [, method, path, candidateId] = Bun.argv;
+const [, method, path, argument] = Bun.argv;
 const response = await fetch('http://127.0.0.1:3201' + path, {
 	method, redirect: 'error', proxy: '', headers: { accept: 'application/json',
-		...(candidateId !== undefined && { 'content-type': 'application/json' }) },
-	body: candidateId !== undefined ? JSON.stringify({ candidateId }) : undefined,
+		...(argument !== undefined && { 'content-type': 'application/json' }) },
+	body: argument === undefined ? undefined : path === '/authority' ? argument : JSON.stringify({ candidateId: argument }),
 });
 // Preserve the controller's full JSON, including any patch evidence, without projection or truncation.
 const text = await response.text();

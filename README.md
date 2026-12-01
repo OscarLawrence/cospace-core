@@ -12,6 +12,7 @@ A local CoSpace node runs MAS and a TerminusDB-backed Markdown KB for each regis
 | Durable, versioned KB for collaboration | The KB stores task records, checkpoints, proposals, advisory reviews, approvals and merge receipts separately from knowledge branches. There is no general historical page-read API or built-in backup/restore command. |
 | Live manager helps land a reviewed change | The live Genesis manager resumed a durable task, wrote the task KB page, and proposed the exact Git/KB pair. The operator committed the manager's Markdown draft in the task worktree, then reviewed and merged the pair. `bun run smoke:task` provides repeatable infrastructure coverage using scripted ACP, real MAS/MCP, Git, TerminusDB, and the operator CLI. |
 | Reviewed Copack inspection | One preinstalled read-only inspector template. The live Genesis manager drafted its descriptor; the operator activated the exact merged candidate separately, and the TUI returned the same inventory as `copack list`. |
+| Policy-scoped patch authority | One explicitly enrolled task on a fresh `cospace` checkout accepts one bounded patch commit from a builder with no shell. Proposing, reviewing, approving, merging, activation and policy changes are granted separately in private controller state; human-gated is the default and an autonomous operator can act only on the enrolled task after independent passing review. Verified by `smoke:task`, not yet with the live provider. |
 | Verifiable publication and peer adoption | Pinned Ed25519 identity and a signed current catalog. Asset and one-file Copack release snapshots include SHA-256. Service URLs are links, not managed deployments. There is no published release history, Git/KB provenance for release snapshots, peer import, or network-wide discovery. Live Genesis Copack publication verification is pending. |
 
 ## Work on a Genesis task
@@ -42,6 +43,45 @@ If the merge is interrupted, inspect `task status` and retry `task merge` with t
 
 Task-enabled spaces are for a trusted local workspace with trusted local Git configuration. The operator endpoint is private to the controller container. The Git worktrees share metadata with the root, so shell-capable agents are not sandboxed from Git main or its refs. Assign shell tools only to trusted agents. Back up the private node state (including the registry, activation records and release objects), the Git repository (including `refs/cospace/`), and the matching TerminusDB volume before upgrading or relying on Genesis for real work. See the [CoSpace KB README](../cospace-kb/README.md#terminusdb-provisioning-and-existing-volumes) for scoped database grants, existing volume layouts, and upgrade precautions.
 
+### Task-scoped patch pilot
+
+Use an ordinary clone of `cospace/` on `main`, separate from the checkouts supplying the runtime code. Copy [the pilot `.space` team](fixtures/pilot/.space) into the clone and commit it before registering the clone as a task-enabled space. Use separate node state if Genesis is already running. A space enrolls only its registered repository root and one explicitly chosen, fresh task. A Copack member or nested checkout is not enrolled by membership.
+
+1. Start the task-enabled space using the workflow above. Ask the manager to create a fresh task for one small, tracked text edit (for example, in `README.md`). Note the task ID. Creation provisions its Git worktree and KB branch.
+2. Read the current policy with `bun src/cli.ts authority status pilot`. Save the following JSON as `policy.json`, substituting the task ID. Review it and apply it with `bun src/cli.ts authority apply pilot CURRENT_POLICY_ID policy.json`.
+
+   ```json
+   {
+     "version": 1,
+     "mode": "autonomous",
+     "operators": ["human:local-operator", "agent:operator"],
+     "permissions": {
+       "propose": ["agent:manager"],
+       "review": ["human:local-operator", "agent:manager", "agent:candidate-reviewer"],
+       "approve": ["human:local-operator", "agent:operator"],
+       "merge": ["human:local-operator", "agent:operator"],
+       "activate": ["human:local-operator"],
+       "changePolicy": ["human:local-operator"]
+     },
+     "pilot": {
+       "taskId": "REPLACE_WITH_TASK_ID",
+       "builder": "agent:patch-builder",
+       "paths": ["README.md"]
+     }
+   }
+   ```
+
+3. `/resume TASK` in manager chat. Ask the manager to delegate the edit, propose the resulting Git commit with the unchanged KB revision, and get independent review of that exact candidate. In `autonomous` mode, ask it to delegate approval and merge to `operator` if the review passes. In `human-gated` mode, use the human CLI review, approve and merge commands above.
+4. `bun src/cli.ts task status pilot TASK` shows the patch commit, proposal, reviews, approval, and merge receipts with the acting identities and policy IDs. Verify the receipts against the candidate. Change the policy explicitly to enroll another task.
+
+The patch tool accepts one literal, unique replacement in one enrolled, tracked UTF-8 regular file (32 KiB maximum). It has no shell, takes no task or repository override, and commits only in the provisioned worktree. The controller checks the enrolled path, branch, exact commit and unchanged KB revision independently of MAS. For autonomous approval and merge, a current, authorized reviewer other than the builder, proposer, and operator must record a passing review on that candidate. An advisory review by the proposing manager cannot satisfy that gate.
+
+The `operators` role can include the local human CLI principal, named `agent:` principals, or named `workflow:` principals; role membership alone grants no action. The manager service uses the logical `agent:manager` identity; the trusted MAS host supplies the named specialist identities from their team IDs. A trusted workflow on the private task network can use the credential from `authority workflow-token SPACE WORKFLOW` with `X-CoSpace-Actor: workflow:WORKFLOW` and the task controller's candidate endpoints. Nonhuman operator grants apply only to the enrolled task, only in `autonomous` mode, and only for the actions granted. In this pilot the local human is the only principal eligible for capability activation or policy changes.
+
+The `patch-builder`, `candidate-reviewer`, and `operator` in the pilot fixture declare `taskRole: pilot-specialist`, so they receive no workspace or custom tools. Keep that property when changing the team: a pilot agent named by policy gains pilot tools in addition to whatever else its definition grants. A policy that removes the local human from `changePolicy` cannot change policy again through the API.
+
+Without explicit enrollment, existing spaces remain human-gated. Policy is stored in private controller state beside the activation records, with a history of policy IDs and authorized changes. Applying a replacement uses the expected policy ID and the existing policy's `changePolicy` permission. Git, KB and team definitions supply no authority grants. A merged capability still requires separate activation of the exact candidate.
+
 ### Review and activate the Copack inspector
 
 For the actual Genesis workspace, follow the [outer runbook](../README.md#copack-demo-review-and-activate-the-inspector) from the outer root, including the runtime restart to load updated code. The slice supports declarative capability authoring for one preinstalled template, `copack-inspect`, not arbitrary tool code. The manager creates an explicitly requested task and returns its ID. Select it with `/resume TASK`, then ask the manager to use `space_task-capability-draft` with the current task version and a rationale, and `space_task-propose` with the updated version. The draft commits the canonical `copack-inspect.capability.json` descriptor; make no KB edits. Get both the task and candidate IDs.
@@ -71,7 +111,7 @@ bun run smoke:genesis
 bun run smoke:task
 ```
 
-The smoke test builds the MAS image, or uses a compatible local base via `COSPACE_MAS_IMAGE`, then overlays a scripted ACP executable. It creates a throwaway workspace, registry and Docker project. It discovers the signed catalog, rejects a tokenless manager request, writes a page via the CLI, and uses authenticated WebSocket chat through MAS to call the real `kb-home`, `kb-get`, and `kb-search` MCP handlers against real TerminusDB. It repeats the reads after Compose down/up and checks the same content and data version. It removes its containers, test volumes, and tagged test images. Network access may be needed to pull images and install dependencies; no model credentials or model requests are involved. This does not launch the TUI or verify stock OpenCode or a live provider.
+The smoke tests build the MAS image, or use a compatible local base via `COSPACE_MAS_IMAGE`, then overlay a scripted ACP executable. They use throwaway workspaces, registries, Docker projects and real TerminusDB, and remove their containers, test volumes, and tagged test images. `smoke:genesis` exercises catalog discovery and KB-grounded authenticated WebSocket chat across a Compose restart. `smoke:task` also enrolls a disposable clone of this repository, verifies patch boundaries, and exercises independent review and operator approval and merge through the real MAS/MCP tools. Network access may be needed to pull images and install dependencies. These checks do not launch the TUI, use model credentials, or verify a live provider.
 
 ## Run a local space with a real provider
 
