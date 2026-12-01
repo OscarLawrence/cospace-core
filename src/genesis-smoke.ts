@@ -21,13 +21,14 @@ const built: string[] = [];
 let state: ReturnType<typeof load> | undefined;
 let server: ReturnType<typeof startNode> | undefined;
 
-function run(command: string[], input?: string) {
-	const result = Bun.spawnSync(command, { cwd: root, env, stdin: input === undefined ? 'ignore' : Buffer.from(input), stdout: 'inherit', stderr: 'inherit' });
+function run(command: string[], input?: string, stdout: 'inherit' | 'pipe' = 'inherit') {
+	const result = Bun.spawnSync(command, { cwd: root, env, stdin: input === undefined ? 'ignore' : Buffer.from(input), stdout, stderr: 'inherit' });
 	if (result.exitCode !== 0) throw new Error(`Failed (${result.exitCode}): ${command.join(' ')}`);
+	return result.stdout?.toString().trim() ?? '';
 }
 
-function cli(args: string[], input?: string) {
-	run([process.execPath, join(root, 'src/cli.ts'), ...args], input);
+function cli(args: string[], input?: string, stdout?: 'inherit' | 'pipe') {
+	return run([process.execPath, join(root, 'src/cli.ts'), ...args], input, stdout);
 }
 
 async function chat(url: URL, token: string) {
@@ -74,17 +75,39 @@ try {
 	cli(['node', 'init']);
 	cli(['space', 'add', 'genesis', workspace]);
 	cli(['publish', 'manager', 'genesis', 'manager']);
+	// Capture the one-time credential so it never appears in smoke output.
+	const credential = cli(['space', 'collaborator', 'add', 'genesis', 'smoke-collaborator'], undefined, 'pipe');
+	assert(credential, 'Collaborator add did not return a credential');
 	state = load(dir);
 	const space = state.spaces.genesis!;
 	const body = `The smoke marker is ${crypto.randomUUID()}.\n`;
-	const boot = async () => startNode(dir, state!, await startSpaces(dir, state!), '127.0.0.1', 0);
-	const verify = async (gateway: NonNullable<typeof server>) => {
+	const knowledgeBackends = new Map<string, string>();
+	const boot = async () => {
+		const snapshot = state = load(dir);
+		knowledgeBackends.clear();
+		const backends = await startSpaces(dir, snapshot, knowledgeBackends);
+		return startNode(dir, snapshot, backends, '127.0.0.1', 0, knowledgeBackends);
+	};
+	const bearer = { authorization: `Bearer ${credential}` };
+	const homePage = (gateway: NonNullable<typeof server>) => fetch(new URL('/spaces/genesis/knowledge/pages/home', gateway.url), {
+		headers: bearer, signal: AbortSignal.timeout(15_000),
+	});
+	const verify = async (gateway: NonNullable<typeof server>, checkCollaborator = false) => {
 		const catalog = await discover(gateway.url.href, nodeId(state!.publicKey));
 		assert.equal(catalog.spaces[0]?.id, space.id);
 		const publication = catalog.spaces[0]?.publications[0];
 		assert(publication?.kind === 'manager' && publication.ask && publication.chat);
 		const unauthorized = await fetch(new URL(publication.ask, gateway.url), { method: 'POST' });
 		assert.equal(unauthorized.status, 401);
+		if (checkCollaborator) {
+			const ask = await fetch(new URL(publication.ask, gateway.url), {
+				method: 'POST', headers: { ...bearer, 'content-type': 'application/json' },
+				body: JSON.stringify({ question: 'Run the scripted KB checks' }), signal: AbortSignal.timeout(15_000),
+			});
+			assert.equal(ask.status, 401, 'Collaborator must not be able to use the published manager ask endpoint');
+			const chatHandshake = await fetch(new URL(publication.chat, gateway.url), { headers: bearer, signal: AbortSignal.timeout(15_000) });
+			assert.equal(chatHandshake.status, 401, 'Collaborator must not be able to use the published manager chat endpoint');
+		}
 		const [home, page, search, missing] = JSON.parse(await chat(new URL(publication.chat, gateway.url), space.token));
 		assert.equal(home.page.slug, 'home');
 		assert.equal(page.page.slug, 'runbook');
@@ -96,17 +119,34 @@ try {
 		assert(page.revision);
 		assert.equal(home.revision, page.revision);
 		assert.equal(search.revision, page.revision);
+		if (checkCollaborator) {
+			const response = await homePage(gateway);
+			assert.equal(response.status, 200, 'Collaborator should be able to read the published KB home page');
+			assert.deepEqual(await response.json(), home);
+		}
 		return page.revision;
 	};
 	server = await boot();
+	const kbContainer = compose(dir, state, ['ps', '-q', 'kb-genesis'], 'pipe');
+	assert(kbContainer, 'Docker must be running the Genesis KB container');
+	const bindings = JSON.parse(run(['docker', 'inspect', '--format', '{{json .HostConfig.PortBindings}}', kbContainer], undefined, 'pipe'));
+	const kbBindings = bindings['3100/tcp'];
+	assert.equal(kbBindings?.length, 1, 'Docker must configure exactly one KB port binding');
+	assert.equal(kbBindings[0].HostIp, '127.0.0.1');
+	assert.match(kbBindings[0].HostPort, /^0?$/, 'Docker must choose the KB host port dynamically');
+	const kbPort = compose(dir, state, ['port', 'kb-genesis', '3100'], 'pipe');
+	assert.match(kbPort ?? '', /^127\.0\.0\.1:[1-9]\d*$/, 'Docker must publish the KB on IPv4 loopback');
+	assert.equal(knowledgeBackends.get('genesis'), `http://${kbPort}`);
 	cli(['space', 'page', 'genesis', 'runbook', 'Smoke runbook'], body);
-	const before = await verify(server);
+	const before = await verify(server, true);
+	cli(['space', 'collaborator', 'revoke', 'genesis', 'smoke-collaborator']);
 	await server.stop(true);
 	server = undefined;
 	cli(['node', 'down']);
 	server = await boot();
+	assert.equal((await homePage(server)).status, 401, 'Revoked collaborator must be denied after restart');
 	assert.equal(await verify(server), before);
-	console.log('Genesis smoke passed: signed catalog, gateway → MAS → real MCP → TerminusDB, and persistence across down/up. ACP agent was scripted.');
+	console.log('Genesis smoke passed: signed catalog, gateway → MAS → real MCP → TerminusDB, persistence across down/up, and collaborator KB access via Docker loopback, manager denial, and revocation. ACP agent was scripted.');
 } catch (error) {
 	if (state && await Bun.file(join(dir, 'compose.json')).exists()) {
 		try { compose(dir, state, ['logs', '--tail', '40']); }

@@ -6,7 +6,7 @@ import { compose } from './runtime';
 import { load } from './state';
 
 type Input = Record<string, unknown>;
-type Call = [name: string, args: Input];
+type Call = [name: string, args: Input, expectError?: true];
 type Page = { slug: string; title: string; body: string };
 type Candidate = { id: string; gitBase: string; git: string; kbBase: string; kb: string };
 type Checkpoint = { summary: string; nextAction: string; evidence: string[]; blockers?: string[]; createdAt?: string };
@@ -15,6 +15,20 @@ const pageFields = ({ slug, title, body }: Page): Page => ({ slug, title, body }
 type Task = { id: string; version: number; status: string; worktree?: string; candidate?: Candidate;
 	latestCheckpoint?: Checkpoint; latestReview?: Review; approval?: { candidateId: string };
 	merge?: { candidateId: string; gitReceipt: string; kbReceipt: string; finishedAt: string } };
+type Interview = ReturnType<typeof conversation>;
+const descriptor = 'copack-inspect.capability.json';
+const copack = {
+	version: 1, name: 'smoke.Widget',
+	// These outputs need not exist to inspect their declarations.
+	artifacts: [{ name: 'Web', path: 'unbuilt/widget.bin' }, { name: 'Docs', path: 'unbuilt/docs.zip' }],
+	services: [{ name: 'frontend', artifact: 'Web' }],
+};
+const expectedInspection = {
+	package: copack.name,
+	artifacts: [{ name: 'Web' }, { name: 'Docs' }],
+	services: copack.services,
+	status: 'Declarations only. Publication and running status were not checked.',
+};
 
 // Copied into a disposable image as an executable. Only the model is scripted:
 // each prompt asks it to call the real MAS stdio MCP server supplied by ACP.
@@ -24,22 +38,29 @@ async function scriptedAcp() {
 	type Stdio = { name: string; command: string; args: string[]; env?: { name: string; value: string }[] };
 	let sessionId: string, space: Stdio | undefined;
 	const send = (message: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
-	async function call(name: string, args: object) {
+	async function call(name: string, args: object, expectError?: true) {
 		if (!space) throw new Error('Missing space MCP server');
 		const child = Bun.spawn([space.command, ...space.args], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
 			env: { ...process.env, ...Object.fromEntries(space.env?.map(({ name, value }) => [name, value]) ?? []) } });
 		const write = (message: object) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 		const lines = createInterface({ input: Readable.from(child.stdout), crlfDelay: Infinity });
 		const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
+		const list = name === 'tools/list';
 		try {
 			write({ id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'task-smoke', version: '1' } } });
 			for await (const line of lines) {
 				const reply = JSON.parse(line);
-				if (reply.error || reply.result?.isError) throw new Error(`MCP ${name}: ${line}`);
+				if (reply.error || reply.result?.isError) {
+					if (expectError && reply.id === 2) return reply.error?.message ?? reply.result.content.at(-1).text;
+					throw new Error(`MCP ${name}: ${line}`);
+				}
 				if (reply.id === 1) {
 					write({ method: 'notifications/initialized' });
-					write({ id: 2, method: 'tools/call', params: { name, arguments: args } });
-				} else if (reply.id === 2) return JSON.parse(reply.result.content.at(-1).text);
+					write(list ? { id: 2, method: 'tools/list' } : { id: 2, method: 'tools/call', params: { name, arguments: args } });
+				} else if (reply.id === 2) {
+					if (expectError) throw new Error(`MCP ${name} unexpectedly succeeded`);
+					return list ? reply.result.tools.map((tool: { name: string }) => tool.name) : JSON.parse(reply.result.content.at(-1).text);
+				}
 			}
 			throw new Error(`MCP disconnected during ${name}`);
 		} finally {
@@ -63,8 +84,8 @@ async function scriptedAcp() {
 			if (method === 'session/prompt') {
 				const prompt: string = params.prompt[0].text;
 				const scoped = prompt.startsWith('Active task snapshot');
-				const [name, args] = JSON.parse(scoped ? prompt.split('\n\nRequest:\n').at(-1)! : prompt) as Call;
-				const value = await call(name, args);
+				const [name, args, expectError] = JSON.parse(scoped ? prompt.split('\n\nRequest:\n').at(-1)! : prompt) as Call;
+				const value = await call(name, args, expectError);
 				const text = JSON.stringify({ value, snapshot: scoped ? JSON.parse(prompt.split('\n')[1]!) : null, cwd: process.cwd() });
 				send({ method: 'session/update', params: { sessionId: sessionId!, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
 				result = { stopReason: 'end_turn' };
@@ -110,6 +131,12 @@ async function* conversation(url: URL, token: string, resume?: string) {
 	} finally { socket.close(); }
 }
 
+async function turn<T>(session: Interview, name: string, args: Input = {}, expectError?: true) {
+	const { value } = await session.next(JSON.stringify(expectError ? [name, args, expectError] : [name, args]));
+	assert(value?.answer, `No reply to ${name}`);
+	return value.answer as { value: T; snapshot: Partial<Task> | null; cwd: string };
+}
+
 const api = Bun.argv.slice(2).includes('--api');
 assert(Bun.argv.slice(2).every(arg => arg === '--api'), 'Usage: bun run smoke:task [--api]');
 const uid = process.getuid?.(), gid = process.getgid?.();
@@ -141,6 +168,16 @@ const cli = (args: string[], options?: { input?: string; failure?: RegExp }) => 
 const git = (cwd: string, ...args: string[]) => run(['git', ...args], { cwd });
 const operator = <T>(action: string, ...args: string[]) => JSON.parse(cli(['task', action, 'smoke', ...args])) as T;
 const taskStatus = (id: string) => operator<{ task: Task }>('status', id).task;
+const capabilityStatus = () => JSON.parse(cli(['capability', 'status', 'smoke']));
+
+async function verifyInspection(chat: Interview, active: boolean) {
+	const tools = (await turn<string[]>(chat, 'tools/list')).value;
+	assert(tools.includes('task-get'), 'Expected the real manager MCP tool list');
+	assert.equal(tools.includes('copack-inspect'), active);
+	assert(!tools.includes('task-capability-draft'), 'Drafting requires a selected task');
+	if (active) assert.deepEqual((await turn(chat, 'copack-inspect')).value, expectedInspection);
+	else assert.match((await turn<string>(chat, 'copack-inspect', {}, true)).value, /not found|unknown tool|unavailable/i);
+}
 
 function bootNode() {
 	const proc = Bun.spawn([process.execPath, join(root, 'src/cli.ts'), 'node', 'start', '127.0.0.1', '0'], { cwd: root, env, stdout: 'pipe', stderr: 'inherit' });
@@ -201,6 +238,7 @@ try {
 		await cp(join(mas, '.space/tools', tool), join(workspace, '.space/tools', tool), { recursive: true });
 	}
 	await Bun.write(join(workspace, '.gitignore'), '/.mas-space/\n');
+	if (!api) await Bun.write(join(workspace, 'copack.json'), JSON.stringify(copack, null, 2) + '\n');
 	git(workspace, 'init', '-b', 'main');
 	git(workspace, 'add', '.');
 	git(workspace, '-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.test', 'commit', '-m', 'Fixture base');
@@ -246,11 +284,6 @@ try {
 		service(`${path}/review`, 'POST', { ...review, expectedVersion: proposed.version });
 	} else {
 		const chat = await startChat();
-		const turn = async <T>(session: typeof chat, name: string, args: Input = {}) => {
-			const { value } = await session.next(JSON.stringify([name, args]));
-			assert(value?.answer, `No reply to ${name}`);
-			return value.answer as { value: T; snapshot: Partial<Task> | null; cwd: string };
-		};
 		try {
 			const initial = (await chat.next()).value!.sessionId;
 			const created = await turn<{ task: Task }>(chat, 'task-create', create);
@@ -331,18 +364,88 @@ try {
 	assert.equal(merged.merge?.gitReceipt, candidate.git);
 	assert.equal(merged.merge?.kbReceipt, candidate.kb);
 	assert(merged.merge?.finishedAt);
-	const verifyMain = async () => {
+	const verifyMain = async (gitHead = candidate.git) => {
 		assert.equal(git(workspace, 'symbolic-ref', 'HEAD'), 'refs/heads/main');
-		assert.equal(git(workspace, 'rev-parse', 'HEAD'), candidate.git);
-		assert.equal(git(workspace, 'rev-parse', 'refs/cospace/targets/main'), candidate.git);
+		assert.equal(git(workspace, 'rev-parse', 'HEAD'), gitHead);
+		assert.equal(git(workspace, 'rev-parse', 'refs/cospace/targets/main'), gitHead);
 		assert.equal(await Bun.file(join(workspace, file)).text(), contents);
-	const landed = mainPage();
-	assert.deepEqual(pageFields(landed.page), page);
+		const landed = mainPage();
+		assert.deepEqual(pageFields(landed.page), page);
 		assert.equal(landed.revision, candidate.kb);
 	};
 	await verifyMain();
 	assert.deepEqual(operator<{ task: Task }>('merge', id, candidate.id).task, merged);
 	await verifyMain();
+	let capability: { task: Task; candidate: Candidate; activationId: string } | undefined;
+	if (!api) {
+		stage = 'drafting and proposing an isolated capability through selected manager MCP';
+		const inactive = { authoring: true, copackInspect: null };
+		assert.deepEqual(capabilityStatus(), inactive);
+		const author = await startChat();
+		let task: Task, capCandidate: Candidate;
+		const rationale = 'Read the declared artifacts and services without accessing the outputs';
+		try {
+			const initial = (await author.next()).value!.sessionId;
+			await verifyInspection(author, false);
+			task = (await turn<{ task: Task }>(author, 'task-create', {
+				requestKey: `${marker} capability`, title: 'Copack inspector capability', goal: 'Draft the Copack inspector capability',
+				acceptanceCriteria: ['Only the capability descriptor changes; no KB edits'],
+			})).value.task;
+			const selected = (await author.next(`/resume ${task.id}`)).value!;
+			assert.notEqual(selected.sessionId, initial);
+			assert.equal(selected.answer, undefined);
+			const listing = await turn<string[]>(author, 'tools/list');
+			assert.equal(listing.snapshot?.id, task.id);
+			assert(listing.value.includes('task-capability-draft'));
+			assert(!listing.value.includes('copack-inspect'));
+			const draft = await turn<{ task: Task; commit: string }>(author, 'task-capability-draft', { expectedVersion: task.version, rationale });
+			assert.equal(draft.value.task.id, task.id);
+			assert.equal(draft.value.task.version, task.version + 1);
+			task = (await turn<{ task: Task }>(author, 'task-propose', {
+				taskId: task.id, expectedVersion: draft.value.task.version, summary: 'Review the Copack inspector descriptor',
+			})).value.task;
+			assert.equal(task.status, 'proposed');
+			capCandidate = task.candidate!;
+			assert.equal(capCandidate.git, draft.value.commit);
+		} finally { await author.return(undefined); }
+
+		stage = 'reviewing the capability candidate and requiring merge before activation';
+		assert.equal(capCandidate.gitBase, candidate.git);
+		assert.equal(capCandidate.kbBase, candidate.kb);
+		assert.equal(capCandidate.kb, capCandidate.kbBase);
+		const capEvidence = operator<{ candidate: Candidate; gitPatch: string; kbChanges: unknown[] }>('review', task.id);
+		assert.deepEqual(capEvidence.candidate, capCandidate);
+		assert.deepEqual(capEvidence.kbChanges, []);
+		assert.equal(git(workspace, 'diff', '--name-status', capCandidate.gitBase, capCandidate.git), `A\t${descriptor}`);
+		assert(capEvidence.gitPatch.includes(`+++ b/${descriptor}\n`));
+		assert(capEvidence.gitPatch.includes(`"rationale": "${rationale}"`));
+		await verifyMain();
+		assert.equal(await Bun.file(join(workspace, descriptor)).exists(), false);
+		assert.equal(operator<{ task: Task }>('approve', task.id, capCandidate.id).task.status, 'approved');
+		cli(['task', 'activate', 'smoke', task.id, capCandidate.id], { failure: /HTTP 409.*fully merged/i });
+		assert.deepEqual(capabilityStatus(), inactive);
+		const inspection = await startChat();
+		try {
+			await inspection.next();
+			await verifyInspection(inspection, false);
+			stage = 'merging without activation, then activating explicitly and inspecting via MCP';
+			const landed = operator<{ task: Task }>('merge', task.id, capCandidate.id).task;
+			assert.equal(landed.status, 'merged');
+			assert.equal(landed.merge?.gitReceipt, capCandidate.git);
+			assert.equal(landed.merge?.kbReceipt, capCandidate.kb);
+			await verifyMain(capCandidate.git);
+			assert.deepEqual(capabilityStatus(), inactive);
+			await verifyInspection(inspection, false);
+			const { activation } = operator<{ activation: { id: string; taskId: string; candidateId: string } }>('activate', task.id, capCandidate.id);
+			assert.match(activation.id, /^[a-f0-9]{64}$/);
+			assert.equal(activation.taskId, task.id);
+			assert.equal(activation.candidateId, capCandidate.id);
+			assert.deepEqual(capabilityStatus(), { authoring: true, copackInspect: activation.id });
+			await verifyInspection(inspection, true);
+			capability = { task: landed, candidate: capCandidate, activationId: activation.id };
+		} finally { await inspection.return(undefined); }
+	}
+
 	stage = 'verifying receipts and main state survive CLI down/up';
 	await node.stop();
 	node = undefined;
@@ -350,9 +453,24 @@ try {
 	node = bootNode();
 	await node.address;
 	assert.deepEqual(taskStatus(id), merged);
-	await verifyMain();
+	await verifyMain(capability?.candidate.git);
 	assert.deepEqual(operator<{ task: Task }>('merge', id, candidate.id).task, merged);
-	await verifyMain();
+	await verifyMain(capability?.candidate.git);
+	if (capability) {
+		stage = 'checking persisted activation and revoking inspection through the operator CLI';
+		assert.deepEqual(taskStatus(capability.task.id), capability.task);
+		assert.deepEqual(capabilityStatus(), { authoring: true, copackInspect: capability.activationId });
+		const inspection = await startChat();
+		try {
+			await inspection.next();
+			await verifyInspection(inspection, true);
+			cli(['capability', 'disable', 'smoke']);
+			assert.deepEqual(capabilityStatus(), { authoring: true, copackInspect: null });
+			await verifyInspection(inspection, false);
+			assert.deepEqual(taskStatus(capability.task.id), capability.task);
+			await verifyMain(capability.candidate.git);
+		} finally { await inspection.return(undefined); }
+	}
 } catch (error) {
 	failed = true;
 	console.error(`Task Docker smoke failed while ${stage}`);
@@ -377,4 +495,4 @@ try {
 
 console.log(api
 	? 'Task Docker API diagnostic passed: manager HTTP, operator CLI, Git and TerminusDB. MAS started; ACP/MCP and /resume were not exercised.'
-	: 'Task Docker smoke passed: gateway → MAS → scripted ACP → real MCP, fresh /resume, Git/KB branch edits, operator CLI, exact retry and down/up persistence.');
+	: 'Task Docker smoke passed: gateway → MAS → scripted ACP → real MCP, fresh /resume, Git/KB edits, exact CLI merge retry, and Copack draft, activation, inspection, down/up persistence and revocation.');

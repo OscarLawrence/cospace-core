@@ -16,6 +16,9 @@ export function manifest(state: State) {
 				case 'manager': return { id, kind: 'manager', ask: `${base}/ask`, chat: `${base}/chat`, auth: 'bearer' };
 				case 'asset': return { id, kind: 'asset', url: base, sha256: publication.sha256 };
 				case 'service': return { id, kind: 'service', url: publication.url };
+				case 'release': return { id, kind: 'release', url: `${base}/releases/${publication.releaseId}`,
+					releaseId: publication.releaseId, package: publication.package, artifact: publication.artifact,
+					manifestSha256: publication.manifestSha256, sha256: publication.sha256, size: publication.size, declaredServices: publication.declaredServices };
 				}
 			}),
 		})),

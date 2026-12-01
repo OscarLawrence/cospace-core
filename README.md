@@ -4,14 +4,15 @@ A local CoSpace node runs MAS and a TerminusDB-backed Markdown KB for each regis
 
 ## Status against the Genesis target
 
-**CoSpace is Genesis.** Register the CoSpace workspace as one space even while MAS, KB, and CoSpace live in separate checkouts. The local task workflow is implemented; adopting the actual root and landing a real change with a live model still needs an operator run.
+**CoSpace is Genesis.** Register the CoSpace workspace as one space even while MAS, KB, and CoSpace live in separate checkouts. Live chat has been exercised on Genesis; landing a reviewed change with a live model still needs an operator run.
 
 | Target | What this code actually delivers |
 | --- | --- |
 | Adopt and reopen the actual CoSpace Git root with a portable space identity | Registers the Git root and existing `.space/space.yaml` in the local node registry. The ID survives restarts with that registry; there is no workspace-owned ID or migration from older Genesis stores. |
 | Durable, versioned KB for collaboration | The KB stores task records, checkpoints, proposals, advisory reviews, approvals and merge receipts separately from knowledge branches. There is no general historical page-read API or built-in backup/restore command. |
 | Live manager helps land a reviewed change | `bun run smoke:task` uses scripted ACP with real MAS/MCP, Git, TerminusDB and the operator CLI. It verifies fresh-session resume, review of the exact Git/KB pair and persisted merges. Live model behavior is unverified. |
-| Verifiable publication and peer adoption | Pinned Ed25519 identity and a signed current catalog; asset snapshots include SHA-256. Service URLs are links, not managed deployments. There is no release history, Git/KB provenance pair, peer import/pinning workflow, or network-wide discovery. Publication is optional for the original Genesis collaboration milestone. |
+| Reviewed Copack inspection | One preinstalled read-only inspector template. The manager can draft a descriptor in a task; the operator activates the exact merged candidate separately. Live Genesis TUI verification is pending. |
+| Verifiable publication and peer adoption | Pinned Ed25519 identity and a signed current catalog. Asset and one-file Copack release snapshots include SHA-256. Service URLs are links, not managed deployments. There is no published release history, Git/KB provenance for release snapshots, peer import, or network-wide discovery. Live Genesis Copack publication verification is pending. |
 
 ## Work on a Genesis task
 
@@ -39,7 +40,24 @@ For an already registered root, use `space enable-tasks genesis` and restart the
 
 If the merge is interrupted, inspect `task status` and retry `task merge` with the **same candidate ID**. The controller records intent before changing either store and uses receipts to finish a partial merge. Keep tracked `main` clean and update Git and KB main through the workflow while it is enabled. A task whose original base has advanced cannot fast-forward; carry its changes into a successor task on the new base and review that candidate. There is no automatic rebase.
 
-Task-enabled spaces are for a trusted local workspace. The operator approval endpoint is private to the controller container. The Git worktrees share metadata with the root, so shell-capable agents are not sandboxed from Git main or its refs. Assign shell tools only to trusted agents. Back up the registry, the Git repository (including `refs/cospace/`), and the TerminusDB volume before relying on Genesis for real work.
+Task-enabled spaces are for a trusted local workspace with trusted local Git configuration. The operator endpoint is private to the controller container. The Git worktrees share metadata with the root, so shell-capable agents are not sandboxed from Git main or its refs. Assign shell tools only to trusted agents. Back up the private node state (including the registry, activation records and release objects), the Git repository (including `refs/cospace/`), and the matching TerminusDB volume before upgrading or relying on Genesis for real work. See the [CoSpace KB README](../cospace-kb/README.md#terminusdb-provisioning-and-existing-volumes) for scoped database grants, existing volume layouts, and upgrade precautions.
+
+### Review and activate the Copack inspector
+
+For the actual Genesis workspace, follow the [outer runbook](../README.md#copack-demo-review-and-activate-the-inspector) from the outer root, including the runtime restart to load updated code. The slice supports declarative capability authoring for one preinstalled template, `copack-inspect`, not arbitrary tool code. The manager creates an explicitly requested task and returns its ID. Select it with `/resume TASK`, then ask the manager to use `space_task-capability-draft` with the current task version and a rationale, and `space_task-propose` with the updated version. The draft commits the canonical `copack-inspect.capability.json` descriptor; make no KB edits. Get both the task and candidate IDs.
+
+Use the review, approval, and merge commands above. Check that the exact candidate changes only the descriptor and has an empty KB diff. Then, from this package, run:
+
+```sh
+bun src/cli.ts task activate genesis "$TASK_ID" "$CANDIDATE_ID"
+bun src/cli.ts capability status genesis
+```
+
+Merge alone does not grant the tool. Activation checks the exact approved and merged candidate, Git and KB merge receipts, and the descriptor's pin to the deployed implementation. A workspace code change cannot self-grant the capability. The operator/manager role boundary is for trusted local operation; manager callers still share one bearer token and the workflow relies on trusted local Git configuration.
+
+Reconnect to the manager and ask it to call `space_copack-inspect` with `{}` (no paths). It reads the registered workspace's current root `copack.json` and returns the package name, artifact names, and service declarations. It does not open declared artifact paths, check publication, or probe running services. Use `bun src/cli.ts capability disable genesis` to revoke access to the tool without reverting the merged descriptor.
+
+Activation is bound to the implementation version and source digest. If an upgrade changes the inspector implementation, it stays inactive until a fresh descriptor for that implementation is drafted, reviewed, and activated.
 
 ## Repeatable infrastructure smoke test
 
@@ -95,6 +113,14 @@ bun src/cli.ts node id
 
 Asset paths are relative to the space workspace. The node serves a snapshot of the file and advertises its SHA-256 digest. A service publication advertises the endpoint of an independently hosted service. Manager publications provide both a streaming WebSocket and an `ask` endpoint accepting `{ "question": "..." }`. Both require the space bearer token; only share it with trusted collaborators who should have access to that manager, its workspace and shared sessions.
 
+### Copack release snapshots
+
+`copack release SPACE ARTIFACT` reads version 1 `copack.json` at the registered workspace root and snapshots one named artifact. The manifest declares a package `name`, `artifacts` with `name` and `path`, and optional `services` with `name` and `artifact`. It is read from the filesystem, so Git tracking is not required for a read; land the demo and outer changes cleanly for a reproducible Genesis run. See the [outer demo commands](../README.md#copack-demo-publish-the-readme-snapshot) for artifact `readme` (`README.md`).
+
+An artifact must be an existing workspace-relative regular file of at most 32 MiB, with no symlinks along its path. Safe file reads require Linux with `/proc`. Copack does not build outputs, package directories, or deploy services. It stores the file and a content-addressed release receipt in private node state and prints the release ID. `publish release SPACE ALIAS RELEASE_ID` advertises that snapshot for the same space after a gateway restart. The signed catalog includes the route `/spaces/SPACE/ALIAS/releases/RELEASE_ID` and the SHA-256 of both the source manifest and the file. Downloads at that exact public route are checked against the snapshot digest. Editing the workspace cannot change the bytes served there; replacing or removing the alias can retire the route, so immutability is not a promise of permanent availability.
+
+### Signed catalog and peers
+
 A node advertises its signed catalog at `/.well-known/cospace.json`. Only spaces with a publication appear in it. To discover a peer, obtain its URL and node ID from its operator, then run:
 
 ```sh
@@ -104,7 +130,17 @@ bun src/cli.ts peer discover NODE_ID
 
 Peers contact each other directly over HTTP(S) and verify catalogs against the pinned Ed25519 identity. The node listens on loopback by default. Peer registration discovers publications; it doesn't grant credentials or start services. Use distinct `COSPACE_HOME` directories and listen ports to try multiple nodes locally.
 
-**Access boundary:** this is for a trusted host and trusted workspaces. Manager callers share one token, workspace, provider and session namespace per space. There are no per-user permissions, individual revocation, token rotation command, or usage quotas at the gateway. The raw MAS port is unauthenticated on host loopback, and workspace modules can run with the MAS container user's privileges. HTTPS would protect traffic in transit, not fix that access model. Don't use this as a public or multi-tenant manager service. Anything explicitly published as an asset or catalog entry is public to anyone who can reach the gateway.
+**Access boundary:** this is for a trusted host and trusted workspaces. Manager callers share one token, workspace, provider, and session namespace per space; the operator uses the local CLI. The raw MAS port is unauthenticated on host loopback, and workspace modules can run with the MAS container user's privileges. Don't use this as a public or multi-tenant manager service. Published assets, releases, and signed catalog entries are public to anyone who can reach the gateway.
+
+### Read-only KB collaborators
+
+```sh
+bun src/cli.ts space collaborator add genesis alice
+bun src/cli.ts space collaborator list genesis
+bun src/cli.ts space collaborator revoke genesis alice
+```
+
+`add` prints a unique bearer credential once. It grants only `GET /spaces/genesis/knowledge/pages/:slug` and `GET /spaces/genesis/knowledge/search?q=...`, with no manager or task access. Additions and revocations apply when the node restarts. A space with collaborators also gets a private-use KB port bound to host loopback; local processes can reach the KB directly.
 
 `COSPACE_HOME` defaults to `~/.cospace`. It holds the private node key, registry, tokens and local asset snapshots; keep it private and back it up alongside the space KB volumes. Use `COSPACE_MAS_DIR` and `COSPACE_KB_DIR` for non-sibling checkouts, or `COSPACE_MAS_IMAGE` to reuse a compatible image built from the MAS Dockerfile.
 

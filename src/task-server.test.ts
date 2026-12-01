@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { capabilityDraft, capabilityPath, inspectorDigest } from './capabilities';
 import { TaskGit } from './task-git';
 import { kbClient, taskHandlers } from './task-server';
 
@@ -93,6 +94,10 @@ function fakeKB() {
 			}
 			return Response.json({ revision: candidate });
 		}
+		if (action === 'merge' && method === 'GET') {
+			return branch.receipt && url.searchParams.get('base') === branch.base && url.searchParams.get('candidate') === branch.receipt
+				? Response.json({ revision: branch.receipt }) : fail(404, 'No matching merge receipt');
+		}
 		return fail(404, `Unexpected KB request: ${method} ${url.pathname}`);
 	} });
 	cleanups.push(() => { server.stop(true); });
@@ -115,7 +120,7 @@ function commit(cwd: string, content: string) {
 	return git(cwd, 'rev-parse', 'HEAD');
 }
 
-function fixture() {
+function fixture(capabilities = false) {
 	const cwd = mkdtempSync(join(tmpdir(), 'cospace-task-server-'));
 	cleanups.push(() => rmSync(cwd, { force: true, recursive: true }));
 	git(cwd, 'init', '-b', 'main');
@@ -123,8 +128,10 @@ function fixture() {
 	git(cwd, 'config', 'user.email', 'task-controller@example.invalid');
 	const base = commit(cwd, 'base');
 	const kb = fakeKB();
+	const directory = join(cwd, '.git', 'test-activation');
+	if (capabilities) mkdirSync(directory);
 	const open = () => {
-		const handlers = taskHandlers(new TaskGit(cwd), kb.client, managerToken);
+		const handlers = taskHandlers(new TaskGit(cwd), kb.client, managerToken, capabilities ? { directory, workspace: cwd } : undefined);
 		return (role: 'manager' | 'operator' | 'anonymous', method: string, path: string, input?: unknown) =>
 			handlers[role === 'operator' ? 'operator' : 'manager'](new Request(`http://controller.test${path}`, {
 				method, headers: { ...(role === 'manager' && { authorization: `Bearer ${managerToken}` }),
@@ -134,6 +141,30 @@ function fixture() {
 	};
 	return { cwd, base, kb: kb.state, open };
 }
+
+test.each(['wrong implementation pin', 'extra Git changes'] as const)('rejects activation of a merged candidate with %s', async fault => {
+	const { open } = fixture(true);
+	const call = open();
+	const { task } = await json<{ task: Task }>(await call('manager', 'POST', '/tasks', {
+		requestKey: 'capability', title: 'Inspector', goal: 'Draft a capability', acceptanceCriteria: ['Activation is gated'],
+	}));
+	const worktree = task.worktree!, path = `/tasks/${task.id}`;
+	const pin = fault === 'wrong implementation pin' ? 'f'.repeat(64) : inspectorDigest();
+	writeFileSync(join(worktree, capabilityPath), capabilityDraft(pin, 'Inspect package declarations'));
+	git(worktree, 'add', '--', capabilityPath);
+	if (fault === 'extra Git changes') commit(worktree, 'unrelated change');
+	else git(worktree, '-c', 'commit.gpgsign=false', 'commit', '-m', 'Draft inspector');
+	const { task: proposed } = await json<{ task: Task }>(await call('manager', 'POST', `${path}/propose`, {
+		expectedVersion: task.version, summary: 'Ready for review',
+	}));
+	const input = { candidateId: proposed.candidate!.id };
+	await json(await call('operator', 'POST', `${path}/approve`, input));
+	await json(await call('operator', 'POST', `${path}/merge`, input));
+	await json(await call('manager', 'POST', `${path}/activate`, input), 404);
+	const { error } = await json<{ error: string }>(await call('operator', 'POST', `${path}/activate`, input), 409);
+	expect(error).toContain(fault === 'wrong implementation pin' ? 'for this deployment' : 'change only its descriptor');
+	expect(await json(await call('manager', 'GET', '/capabilities'))).toEqual({ authoring: true, copackInspect: null });
+});
 
 async function json<T>(response: Response, status = 200): Promise<T> {
 	const body = await response.text();

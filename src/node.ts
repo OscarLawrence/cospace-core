@@ -1,5 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
+import { collaboratorAuthorized, collaboratorHashes } from './collaborator';
+import { readCopackBytes } from './copack';
 import { signedManifest, manifestPath } from './manifest';
 import { own, type State } from './state';
 
@@ -14,19 +16,57 @@ function authorized(request: Request, token: string) {
 	return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-export function startNode(dir: string, state: State, backends: ReadonlyMap<string, string>, hostname: string, port: number) {
+export function startNode(dir: string, state: State, backends: ReadonlyMap<string, string>, hostname: string, port: number,
+	knowledgeBackends: ReadonlyMap<string, string> = new Map()) {
 	const discovery = signedManifest(state);
+	const collaborators = new Map(Object.entries(state.spaces).map(([name, space]) =>
+		[name, collaboratorHashes(space).map(hash => Buffer.from(hash, 'hex'))] as const));
 	return Bun.serve<Chat>({
 		hostname, port, maxRequestBodySize: maxPayload,
 		async fetch(request, server) {
 			const url = new URL(request.url);
 			if (request.method === 'GET' && url.pathname === manifestPath) return Response.json(discovery, { headers: { 'cache-control': 'no-store' } });
-			const match = /^\/spaces\/([a-z][a-z0-9-]*)\/([a-z][a-z0-9-]*)(?:\/(ask|chat))?$/.exec(url.pathname);
+			const knowledge = /^\/spaces\/([a-z][a-z0-9-]{0,47})\/knowledge\/(?:pages\/([a-z][a-z0-9-]{0,63})|search)$/.exec(url.pathname);
+			if (knowledge) {
+				const [, name, page] = knowledge;
+				if (!collaboratorAuthorized(request, collaborators.get(name!) ?? [])) {
+					return new Response('Bearer token required', { status: 401, headers: { 'www-authenticate': 'Bearer', 'cache-control': 'no-store' } });
+				}
+				if (request.method !== 'GET') return new Response('Method not allowed', { status: 405, headers: { allow: 'GET' } });
+				const keys = [...url.searchParams.keys()];
+				if (keys.length && (page || keys.length !== 1 || keys[0] !== 'q')) return new Response('Only search accepts a single q parameter', { status: 400 });
+				const backend = knowledgeBackends.get(name!);
+				if (!backend) return unavailable();
+				try {
+					const upstream = new URL(page ? `/pages/${page}` : '/search', backend);
+					const query = url.searchParams.get('q');
+					if (query !== null) upstream.searchParams.set('q', query);
+					// Rebuild the request and response; do not relay credentials, redirects or arbitrary headers.
+					const result = await fetch(upstream, { method: 'GET', redirect: 'error', proxy: '',
+						signal: AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]) });
+					return new Response(result.body, { status: result.status, headers: {
+						'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+					} });
+				} catch { return unavailable(); }
+			}
+			const match = /^\/spaces\/([a-z][a-z0-9-]*)\/([a-z][a-z0-9-]*)(?:\/(ask|chat)|\/releases\/([a-f0-9]{64}))?$/.exec(url.pathname);
 			if (!match) return notFound();
-			const [, name, id, action] = match;
+			const [, name, id, action, releaseId] = match;
 			const space = own(state.spaces, name!);
 			const publication = space && own(space.publications, id!);
 			if (!space || !publication) return notFound();
+			if (releaseId || publication.kind === 'release') {
+				if (publication.kind !== 'release' || releaseId !== publication.releaseId) return notFound();
+				if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method not allowed', { status: 405 });
+				// Use the very bytes we verified, not a second file read after verification.
+				const bytes = await readCopackBytes(dir, publication).catch(() => undefined);
+				if (!bytes) return notFound();
+				const filename = encodeURIComponent(publication.filename).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`);
+				return new Response(request.method === 'HEAD' ? null : bytes, { headers: {
+					'content-type': 'application/octet-stream', 'x-content-type-options': 'nosniff',
+					'content-length': String(bytes.length), 'content-disposition': `attachment; filename*=UTF-8''${filename}`,
+				} });
+			}
 			if (publication.kind === 'asset' && !action && ['GET', 'HEAD'].includes(request.method)) {
 				const file = Bun.file(join(dir, 'assets', publication.sha256));
 				if (!await file.exists()) return notFound();

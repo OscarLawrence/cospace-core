@@ -2,11 +2,13 @@ import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:c
 import { lstatSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import type { CopackRelease } from './copack';
 
 export type Publication = { kind: 'manager' } | { kind: 'service'; url: string } |
-	{ kind: 'asset'; filename: string; sha256: string };
+	{ kind: 'asset'; filename: string; sha256: string } | ({ kind: 'release' } & CopackRelease);
 export type TaskAccess = { kbToken: string; masToken: string };
-export type Space = { id: string; workspace: string; kbPassword: string; token: string; publications: Record<string, Publication>; tasks?: TaskAccess };
+export type Space = { id: string; workspace: string; kbPassword: string; token: string; publications: Record<string, Publication>;
+	tasks?: TaskAccess; collaborators?: Record<string, string> }; // collaborator ID -> token SHA-256
 export type State = { version: 1; publicKey: string; privateKey: string; spaces: Record<string, Space>; peers: Record<string, string> };
 export const home = () => resolve(Bun.env.COSPACE_HOME || join(homedir(), '.cospace'));
 export const token = () => randomBytes(32).toString('hex');
@@ -20,7 +22,7 @@ export function requireTaskWorkspace(workspace: string) {
 	const rootError = 'Tasks require the exact Git working tree root with a real, local .git directory';
 	if (!lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) throw new Error(rootError);
 	// An absolute bind must not hide runtime files or put the MAS staging area inside the live repo.
-	for (const path of ['/opt/cospace', '/opt/mas', '/home/dev', '/workspace/src', '/workspace/package.json', '/workspace/bun.lock', '/workspace/node_modules']) {
+	for (const path of ['/opt/cospace', '/opt/mas', '/home/dev', '/workspace/src', '/workspace/package.json', '/workspace/bun.lock', '/workspace/node_modules', '/var/lib/cospace-capabilities']) {
 		if (workspace === path || workspace.startsWith(path + sep) || path.startsWith(workspace + sep)) {
 			throw new Error(`Task workspace path overlaps a container runtime path: ${path}`);
 		}

@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { TaskGit } from './task-git';
+import { capabilityDraft, capabilityStore, inspectCopack, inspectorDigest, verifyDraft } from './capabilities';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const slug = /^[a-z][a-z0-9-]{0,63}$/;
@@ -63,7 +64,13 @@ export function kbClient(base: string, token: string): KBCall {
 	};
 }
 
-export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string) {
+export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string, capability?: { directory: string; workspace: string }) {
+	const registry = capability && capabilityStore(capability.directory);
+	const implementation = registry && inspectorDigest();
+	const activeCapability = () => {
+		const active = registry?.read();
+		return active?.implementationSha256 === implementation ? active : undefined;
+	};
 	const get = (id: string) => kb<{ task: Task }>(`/tasks/${id}`).then(result => result.task);
 	const list = () => kb<{ tasks: Task[] }>('/tasks').then(result => result.tasks);
 	const mainKB = () => kb<Revision>('/tasks/base').then(r => r.revision);
@@ -124,6 +131,43 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string) {
 		const { changes } = await kb<{ changes: unknown[] }>(`/tasks/${task.id}/diff?${query}`);
 		await checkCandidate(task, candidate);
 		return { candidate, gitPatch, kbChanges: changes, reviews: task.reviews.filter(r => r.candidateId === candidate.id) };
+	};
+	const draft = async (task: Task, input: Input) => {
+		if (!implementation) throw new Fault(404, 'Capability authoring unavailable');
+		const expected = version(input), rationale = text(input, 'rationale', 400).trim();
+		let bytes: string;
+		try { bytes = capabilityDraft(implementation, rationale); }
+		catch { throw new Fault(400, 'Invalid capability rationale'); }
+		const operation = `capability-draft:${expected}`, fingerprint = hash(bytes);
+		if (task.operations[operation] === fingerprint) {
+			const commit = gitCheck(() => {
+				const head = git.head(task.id);
+				if (git.capabilityChange(task.gitBase, head).bytes !== bytes) conflict('Draft commit has changed');
+				return head;
+			});
+			return { task: taskView(task), commit };
+		}
+		if (expected !== task.version || task.status !== 'active') conflict('Capability drafting requires the current version of an active task');
+		if (await branchKB(task.id) !== task.kbBase) conflict('A capability task cannot also edit the KB');
+		gitCheck(() => git.checkMain(task.gitBase));
+		if (gitCheck(() => git.main()) !== task.gitBase || await mainKB() !== task.kbBase) conflict('Task base has advanced');
+		const commit = await git.draftCapability(task.id, task.gitBase, bytes).catch(error => conflict(error.message));
+		return { task: taskView(await save(task, { operations: { ...task.operations, [operation]: fingerprint } })), commit };
+	};
+	const activate = async (task: Task, candidate: Candidate) => {
+		if (!registry || !implementation) throw new Fault(404, 'Capability activation unavailable');
+		if (task.status !== 'merged' || task.approval?.candidateId !== candidate.id || task.merge?.candidateId !== candidate.id ||
+			!task.merge.finishedAt || task.merge.gitReceipt !== candidate.git || task.merge.kbReceipt !== candidate.kb || candidate.kb !== candidate.kbBase) {
+			conflict('Activation requires a fully merged, exact capability-only candidate');
+		}
+		const query = new URLSearchParams({ base: candidate.kbBase, candidate: candidate.kb });
+		if ((await kb<Revision>(`/tasks/${task.id}/merge?${query}`)).revision !== candidate.kb) conflict('KB receipt does not match the candidate');
+		const descriptorSha256 = gitCheck(() => {
+			if (!git.hasReceipt(task.id, candidate.gitBase, candidate.git)) throw new Error('Git receipt is missing');
+			return verifyDraft(git.landedCapability(candidate.gitBase, candidate.git), implementation);
+		});
+		return { activation: registry.activate({ taskId: task.id, candidateId: candidate.id, git: candidate.git, kb: candidate.kb,
+			descriptorSha256, implementationSha256: implementation }) };
 	};
 	const mutate = async (task: Task, action: string, input: Input) => {
 		const expected = version(input);
@@ -202,6 +246,20 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string) {
 	};
 	const route = async (request: Request, operator: boolean): Promise<unknown> => {
 		const url = new URL(request.url), method = request.method;
+		if (registry && capability) {
+			if (url.pathname === '/capabilities' && method === 'GET') return { authoring: true, copackInspect: activeCapability()?.id ?? null };
+			if (url.pathname === '/capabilities/disable' && operator && method === 'POST') {
+				registry.disable();
+				return { copackInspect: null };
+			}
+			if (url.pathname === '/capabilities/copack-inspect' && !operator && method === 'POST') {
+				const { activationId } = await body(request, ['activationId']);
+				const active = activeCapability();
+				if (!active || activationId !== active.id) conflict('Copack inspector is inactive or its activation changed');
+				try { return await inspectCopack(capability.workspace); }
+				catch { throw new Fault(422, 'Could not read a valid root copack.json'); }
+			}
+		}
 		const [, root, id, action, page, extra] = url.pathname.split('/');
 		if (root !== 'tasks' || extra !== undefined) throw new Fault(404, 'Not found');
 		if (!id && action === undefined) {
@@ -216,9 +274,10 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string) {
 		if (action === undefined && method === 'GET') return { task: operator ? view(task) : taskView(task) };
 		if (operator && page === undefined) {
 			if (action === 'review' && method === 'GET' && task.candidate) return evidence(task, task.candidate);
-			if (method === 'POST' && (action === 'approve' || action === 'merge')) {
+			if (method === 'POST' && (action === 'approve' || action === 'merge' || action === 'activate')) {
 				const candidate = requireCandidate(task, text(await body(request, ['candidateId']), 'candidateId', 200));
 				if (action === 'merge') return { task: await integrate(task, candidate) };
+				if (action === 'activate') return activate(task, candidate);
 				if (task.approval?.candidateId === candidate.id) return { task: view(task) };
 				if (task.status !== 'proposed') conflict('Only a proposed task can be approved');
 				await evidence(task, candidate);
@@ -226,6 +285,7 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string) {
 			}
 		} else if (!operator) {
 			if (page === undefined && method === 'POST') {
+				if (action === 'capability-draft') return draft(task, await body(request, ['expectedVersion', 'rationale']));
 				const fields = action === 'checkpoint' ? ['summary', 'nextAction', 'blockers', 'evidence'] : action === 'propose' ? ['summary']
 					: action === 'review' ? ['candidateId', 'verdict', 'findings'] : undefined;
 				if (fields && action) return { task: await mutate(task, action, await body(request, ['expectedVersion', ...fields])) };
@@ -261,11 +321,12 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string) {
 }
 
 if (import.meta.main) {
-	const { TASK_WORKSPACE, TERMINUS_KB_URL, KB_TASK_TOKEN, MAS_TASK_TOKEN } = Bun.env;
+	const { TASK_WORKSPACE, TASK_CAPABILITY_DIR, TERMINUS_KB_URL, KB_TASK_TOKEN, MAS_TASK_TOKEN } = Bun.env;
 	if (!TASK_WORKSPACE || !TERMINUS_KB_URL || !KB_TASK_TOKEN || !MAS_TASK_TOKEN || KB_TASK_TOKEN === MAS_TASK_TOKEN) {
 		throw new Error('Task controller requires a workspace, KB URL and distinct KB and MAS tokens');
 	}
-	const handlers = taskHandlers(new TaskGit(TASK_WORKSPACE), kbClient(TERMINUS_KB_URL, KB_TASK_TOKEN), MAS_TASK_TOKEN);
+	const handlers = taskHandlers(new TaskGit(TASK_WORKSPACE), kbClient(TERMINUS_KB_URL, KB_TASK_TOKEN), MAS_TASK_TOKEN,
+		TASK_CAPABILITY_DIR ? { directory: TASK_CAPABILITY_DIR, workspace: TASK_WORKSPACE } : undefined);
 	Bun.serve({ hostname: '127.0.0.1', port: 3201, fetch: handlers.operator, maxRequestBodySize: 128 * 1024, idleTimeout: 60 });
 	Bun.serve({ hostname: '0.0.0.0', port: 3200, fetch: handlers.manager, maxRequestBodySize: 128 * 1024, idleTimeout: 60 });
 }

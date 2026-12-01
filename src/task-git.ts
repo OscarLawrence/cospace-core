@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { capabilityLimit, capabilityPath } from './capabilities';
 
 const component = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const mainBranch = 'refs/heads/main';
@@ -10,15 +12,15 @@ const gitArgs = ['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null'
 // Repository selection comes from cwd, not from a parent Git invocation's environment.
 const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
 
-function run(cwd: string, args: string[], input?: string) {
+function run(cwd: string, args: string[], input?: string, override?: Record<string, string>) {
 	const result = Bun.spawnSync([...gitArgs, ...args], {
-		cwd, env: gitEnv(), stdin: input === undefined ? 'ignore' : Buffer.from(input), stdout: 'pipe', stderr: 'pipe',
+		cwd, env: { ...gitEnv(), ...override }, stdin: input === undefined ? 'ignore' : Buffer.from(input), stdout: 'pipe', stderr: 'pipe',
 	});
-	return { code: result.exitCode, out: result.stdout.toString(), error: result.stderr.toString().trim() };
+	return { code: result.exitCode, bytes: result.stdout, out: result.stdout.toString(), error: result.stderr.toString().trim() };
 }
 
-function git(cwd: string, args: string[], input?: string) {
-	const result = run(cwd, args, input);
+function git(cwd: string, args: string[], input?: string, override?: Record<string, string>) {
+	const result = run(cwd, args, input, override);
 	if (result.code !== 0) throw new Error(`Git ${args[0]} failed: ${result.error || result.code}`);
 	return result.out.replace(/\n$/, '');
 }
@@ -182,6 +184,67 @@ export class TaskGit {
 		if (result.error) throw new Error(`Git review diff failed: ${result.error.message}`);
 		if (result.status !== 0) throw new Error(`Git review diff failed: ${result.stderr.toString().trim() || result.signal || result.status}`);
 		return result.stdout.toString();
+	}
+
+	private capabilityBlob(commit: string): string {
+		const entry = git(this.root, ['ls-tree', '-z', this.commit(commit), '--', capabilityPath]);
+		const match = /^100644 blob ([0-9a-f]+)\t[^\0]+\0$/.exec(entry);
+		if (!match || !this.oid.test(match[1]!)) throw new Error('Expected a regular capability descriptor in Git');
+		return match[1]!;
+	}
+
+	capabilityChange(base: string, candidate: string) {
+		this.commit(base);
+		this.commit(candidate);
+		if (git(this.root, ['rev-list', '--parents', '-n', '1', candidate]) !== `${candidate} ${base}`) {
+			throw new Error('Capability candidate must be a single commit on its task base');
+		}
+		const diff = (pathspec: string) => run(this.root, ['diff-tree', '-r', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', base, candidate, '--', pathspec]).code;
+		if (diff(capabilityPath) !== 1 || diff(`:(exclude)${capabilityPath}`) !== 0) throw new Error('Capability candidate must change only its descriptor');
+		const oid = this.capabilityBlob(candidate);
+		if (Number(git(this.root, ['cat-file', '-s', oid])) > capabilityLimit) throw new Error('Capability descriptor is oversized');
+		const blob = run(this.root, ['cat-file', 'blob', oid]);
+		if (blob.code !== 0) throw new Error('Capability descriptor blob could not be read');
+		return { oid, bytes: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(blob.bytes) };
+	}
+
+	landedCapability(base: string, candidate: string) {
+		const head = this.mainHead();
+		if (head !== this.main() || run(this.root, ['merge-base', '--is-ancestor', this.commit(candidate), head]).code !== 0) {
+			throw new Error('Capability candidate is not on the landed main line');
+		}
+		const { oid, bytes } = this.capabilityChange(base, candidate);
+		if (this.capabilityBlob(head) !== oid) throw new Error('Capability descriptor was superseded on main');
+		return bytes;
+	}
+
+	async draftCapability(taskId: string, base: string, bytes: string) {
+		const { task, pin } = this.readyTask(taskId);
+		if (pin.base !== base) throw new Error('Capability draft must use the provisioned Git base');
+		return taskLock(join(task.dir, 'lock'), () => {
+			const head = this.worktreeHead(task);
+			const dirt = git(task.path, ['-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--', capabilityPath]);
+			if (dirt || git(task.path, ['-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=all'])) throw new Error('Capability task worktree must be clean');
+			if (head !== base) {
+				if (this.capabilityChange(base, head).bytes === bytes) return head;
+				throw new Error('Capability drafting requires a fresh task or an exact retry');
+			}
+			const tmp = mkdtempSync(join(tmpdir(), 'cospace-capability-'));
+			try {
+				const env = { GIT_INDEX_FILE: join(tmp, 'index'), GIT_AUTHOR_NAME: 'CoSpace', GIT_AUTHOR_EMAIL: 'capabilities@cospace.local',
+					GIT_COMMITTER_NAME: 'CoSpace', GIT_COMMITTER_EMAIL: 'capabilities@cospace.local' };
+				const blob = git(this.root, ['hash-object', '-w', '--stdin'], bytes);
+				git(this.root, ['read-tree', base], undefined, env);
+				git(this.root, ['update-index', '--add', '--cacheinfo', `100644,${blob},${capabilityPath}`], undefined, env);
+				const tree = git(this.root, ['write-tree'], undefined, env);
+				if (tree === git(this.root, ['rev-parse', `${base}^{tree}`])) throw new Error('Capability descriptor already matches main');
+				const candidate = git(this.root, ['-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', base, '-m', 'Draft CoPack inspector capability'], undefined, env);
+				this.capabilityChange(base, candidate);
+				git(task.path, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--no-squash', '--no-stat', candidate]);
+				this.verify(taskId, base, candidate);
+				return candidate;
+			} finally { rmSync(tmp, { recursive: true, force: true }); }
+		});
 	}
 
 	async create(taskId: string, base: string): Promise<void> {
