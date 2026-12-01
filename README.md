@@ -4,14 +4,14 @@ A local CoSpace node runs MAS and a TerminusDB-backed Markdown KB for each regis
 
 ## Status against the Genesis target
 
-**CoSpace is Genesis.** Register the CoSpace workspace as one space even while MAS, KB, and CoSpace live in separate checkouts. Live chat has been exercised on Genesis; landing a reviewed change with a live model still needs an operator run.
+**CoSpace is Genesis.** Register the CoSpace workspace as one space even while MAS, KB, and CoSpace live in separate checkouts. The [live Genesis run](../README.md#live-verification) verified KB-grounded chat, a reviewed inspector activation, and a paired Git/KB merge with operator review.
 
 | Target | What this code actually delivers |
 | --- | --- |
 | Adopt and reopen the actual CoSpace Git root with a portable space identity | Registers the Git root and existing `.space/space.yaml` in the local node registry. The ID survives restarts with that registry; there is no workspace-owned ID or migration from older Genesis stores. |
 | Durable, versioned KB for collaboration | The KB stores task records, checkpoints, proposals, advisory reviews, approvals and merge receipts separately from knowledge branches. There is no general historical page-read API or built-in backup/restore command. |
-| Live manager helps land a reviewed change | `bun run smoke:task` uses scripted ACP with real MAS/MCP, Git, TerminusDB and the operator CLI. It verifies fresh-session resume, review of the exact Git/KB pair and persisted merges. Live model behavior is unverified. |
-| Reviewed Copack inspection | One preinstalled read-only inspector template. The manager can draft a descriptor in a task; the operator activates the exact merged candidate separately. Live Genesis TUI verification is pending. |
+| Live manager helps land a reviewed change | The live Genesis manager resumed a durable task, wrote the task KB page, and proposed the exact Git/KB pair. The operator committed the manager's Markdown draft in the task worktree, then reviewed and merged the pair. `bun run smoke:task` provides repeatable infrastructure coverage using scripted ACP, real MAS/MCP, Git, TerminusDB, and the operator CLI. |
+| Reviewed Copack inspection | One preinstalled read-only inspector template. The live Genesis manager drafted its descriptor; the operator activated the exact merged candidate separately, and the TUI returned the same inventory as `copack list`. |
 | Verifiable publication and peer adoption | Pinned Ed25519 identity and a signed current catalog. Asset and one-file Copack release snapshots include SHA-256. Service URLs are links, not managed deployments. There is no published release history, Git/KB provenance for release snapshots, peer import, or network-wide discovery. Live Genesis Copack publication verification is pending. |
 
 ## Work on a Genesis task
@@ -28,7 +28,7 @@ bun src/cli.ts node start
 For an already registered root, use `space enable-tasks genesis` and restart the node. Use `space auth genesis` to configure the provider and connect the [MAS TUI](#run-a-local-space-with-a-real-provider).
 
 1. Make a plain-language request. The manager clarifies it as needed and creates the structured task. It returns a task ID; `/resume <task-id>` starts a fresh chat with the latest checkpoint. The task record belongs to the space, not to the ACP session.
-2. The manager delegates Git work in the task's worktree and uses task-scoped KB tools to edit the separate knowledge branch. Have it checkpoint progress and propose the committed Git head and exact KB revision. Agents can review and record advisory findings for that candidate.
+2. The manager uses task-scoped KB tools to edit the separate knowledge branch. For Git changes, it can delegate to a specialist with write and commit tools, or the operator can commit the manager's draft in the task worktree, as in Genesis. Have the manager checkpoint progress and propose the committed Git head and exact KB revision. Agents can review and record advisory findings for that candidate.
 3. As the operator, inspect the candidate and both diffs, then approve and merge that candidate ID:
 
    ```sh
