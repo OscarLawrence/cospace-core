@@ -103,6 +103,14 @@ Try asking the manager to find `mas-guide` and explain how `/reload` works. The 
 
 Register additional workspaces with `space add`. Each needs a valid `.space/space.yaml` and its own non-overlapping checkout. The node runs each space in its own MAS container with its own provider state, network, and KB volume. The node only accepts trusted local workspaces. Stop the foreground gateway with Ctrl+C; use `bun src/cli.ts node down` to stop the containers while retaining their volumes. Restart the gateway after registering a space or changing a publication.
 
+## Copack package membership (design)
+
+A space may contain zero, one, or many Copack packages. In the proposed model, `.space/space.yaml` explicitly lists member directories, and each directory contains its own `copack.json`. A member can be a separate checkout inside the space. Membership is space-local and does not add an entry to the public catalog.
+
+A JavaScript package's `copack.json` overlays the adjacent `package.json`. Identity, version, dependencies, and scripts come from the native manifest; Copack declares the artifacts, services, or tools the package contributes to the space. A custom package declares its identity and contributions directly. Native tools continue to own dependency resolution and builds.
+
+Package membership and native-manifest overlays are not implemented yet. The [Genesis runbook](../README.md#copack-packages-inside-a-space) describes the next milestone; the root manifest release workflow below is available today.
+
 ## Publish and discover
 
 ```sh
