@@ -42,7 +42,7 @@ async function readBounded(file: FileHandle, limit: number, label: string) {
 	return bytes.subarray(0, size);
 }
 
-const validPathText = (path: string) => path.isWellFormed() && !/[\x00-\x1f\x7f\\]/.test(path);
+export const validPathText = (path: string) => path.isWellFormed() && !/[\x00-\x1f\x7f\\]/.test(path);
 
 function outputPath(path: string) {
 	const parts = path.split('/');
@@ -53,15 +53,18 @@ function outputPath(path: string) {
 
 const fdPath = (file: FileHandle) => `/proc/self/fd/${file.fd}`;
 
-async function readWorkspaceFile(workspace: string, parts: readonly string[], limit: number, label: string) {
-	if (process.platform !== 'linux') throw new Error('Copack release requires Linux with /proc/self/fd for safe workspace reads');
+export async function readWorkspaceFile(workspace: string, parts: readonly string[], limit: number, label: string) {
+	if (process.platform !== 'linux') throw new Error('Copack requires Linux with /proc/self/fd for safe workspace reads');
 	if (!isAbsolute(workspace)) throw new Error('Workspace must be an absolute path');
+	if (!parts.length || parts.some(part => !part || part === '.' || part === '..' || part.includes('/') || !validPathText(part))) {
+		throw new Error('Expected a safe workspace-relative file path');
+	}
 	const directories = [...workspace.split('/').filter(Boolean), ...parts.slice(0, -1)];
 	if (directories.some(part => part === '.' || part === '..')) throw new Error('Workspace path must be canonical');
 	let directory = await open('/', directoryFlags);
 	try {
 		// Walk without following symlinks. The descriptor anchors each lookup even if
-		// a workspace path is replaced while a release is being created.
+		// a workspace path is replaced while reading.
 		for (const part of directories) {
 			const next = await open(`${fdPath(directory)}/${part}`, directoryFlags);
 			const previous = directory;
@@ -78,7 +81,7 @@ async function readWorkspaceFile(workspace: string, parts: readonly string[], li
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === 'ENOTDIR' || code === 'ELOOP') throw new Error(`${label} must be inside the workspace without symlinks`);
-		if (code === 'ENOENT') throw new Error(`${label} is missing in the workspace`);
+		if (code === 'ENOENT') throw new Error(`${label} is missing in the workspace`, { cause: error });
 		throw error;
 	} finally { await directory.close(); }
 }

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from '
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { collaboratorToken } from './collaborator';
 import { createCopackRelease, readCopackBytes, readCopackRelease } from './copack';
+import { readCopackInventory } from './copack-inventory';
 import { discover } from './manifest';
 import { startNode } from './node';
 import { compose, operateTask, startSpaces } from './runtime';
@@ -19,7 +20,7 @@ const usage = `CoSpace
   cospace task status SPACE [TASK] | review SPACE TASK
   cospace task approve SPACE TASK CANDIDATE | merge SPACE TASK CANDIDATE | activate SPACE TASK CANDIDATE
   cospace capability status SPACE | disable SPACE
-  cospace copack release SPACE ARTIFACT
+  cospace copack list SPACE | release SPACE ARTIFACT
   cospace publish manager SPACE NAME
   cospace publish service SPACE NAME URL
   cospace publish asset SPACE NAME WORKSPACE_FILE
@@ -27,6 +28,7 @@ const usage = `CoSpace
   cospace publish remove SPACE NAME
   cospace peer add NODE_ID URL | list | discover NODE_ID
 
+Copack list reads explicit package membership and prints declarations as JSON.
 Copack release reads the registered workspace's root copack.json and prints a release ID.
 It snapshots one named regular file (max 32 MiB, relative path, no symlinks; Linux with /proc).
 Publish release advertises that snapshot. Copack service declarations do not start services.
@@ -148,6 +150,11 @@ async function main(args: string[]) {
 	}
 	if (group === 'copack' && action === 'release' && values.length === 2) {
 		console.log(await createCopackRelease(dir, requireSpace(one), two!));
+		return;
+	}
+	if (group === 'copack' && action === 'list' && values.length === 1) {
+		const packages = await readCopackInventory(requireSpace(one).workspace) ?? [];
+		console.log(JSON.stringify({ packages }, null, 2));
 		return;
 	}
 	if (group === 'publish') {

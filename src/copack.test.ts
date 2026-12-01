@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inspectCopack } from './capabilities';
 import { parseManifestBytes } from './copack-manifest';
 import { discover } from './manifest';
 import { startNode } from './node';
@@ -52,6 +53,8 @@ afterEach(async () => {
 });
 
 test('release snapshots one artifact and publishes the immutable bytes through signed discovery', async () => {
+	// Explicit inventory must not change the root-only release workflow.
+	writeFileSync(join(workspace, '.space', 'space.yaml'), 'version: 1\nmanager: manager\npackages: [never-read]\n');
 	const original = Uint8Array.of(0, 0x80, 0xff, 0x20);
 	const path = join(workspace, 'private-build', 'bundle.bin');
 	mkdirSync(join(workspace, 'private-build'));
@@ -99,6 +102,124 @@ test('release snapshots one artifact and publishes the immutable bytes through s
 	servers.push(restarted);
 	expect((await fetch(new URL(url, restarted.url))).status).toBe(404);
 	expect(await (await fetch(new URL(`/spaces/genesis/web/releases/${nextId}`, restarted.url))).text()).toBe('new build');
+});
+
+function members(packages?: unknown) {
+	const config = { version: 1, manager: 'manager', ...(packages !== undefined && { packages }) };
+	writeFileSync(join(workspace, '.space', 'space.yaml'), Bun.YAML.stringify(config));
+}
+
+function member(directory: string, manifest: object, native?: object) {
+	const path = join(workspace, directory);
+	mkdirSync(path, { recursive: true });
+	writeFileSync(join(path, 'copack.json'), JSON.stringify({ version: 1, ...manifest }));
+	if (native) writeFileSync(join(path, 'package.json'), JSON.stringify(native));
+	return path;
+}
+
+test('zero explicit members; omitted membership preserves the legacy root inspector response', async () => {
+	members();
+	member('unlisted', { name: 'unlisted' });
+	expect(JSON.parse(run('copack', 'list', 'genesis'))).toEqual({ packages: [] });
+	expect(await inspectCopack(workspace)).toMatchObject({ packages: [] });
+	writeManifest('out');
+	expect(await inspectCopack(workspace)).toEqual({
+		package: 'example.Widget',
+		artifacts: [{ name: 'Web' }, { name: 'Other' }],
+		services: [{ name: 'frontend', artifact: 'Web' }, { name: 'another-service', artifact: 'Other' }],
+		status: 'Declarations only. Publication and running status were not checked.',
+	});
+	members([]);
+	expect(await inspectCopack(workspace)).toMatchObject({ packages: [] });
+});
+
+test('lists one custom member, then multiple members with native identity and declared contributions', async () => {
+	const guide = { directory: 'guide', name: 'handbook', nativeManifest: null, version: null,
+		artifacts: [{ name: 'guide', path: 'unbuilt/docs.md' }], services: [], tools: [] };
+	member(guide.directory, { name: guide.name, artifacts: guide.artifacts });
+	members([guide.directory]);
+	const state = readFileSync(join(stateDir, 'node.json'), 'utf8');
+	expect(JSON.parse(run('copack', 'list', 'genesis'))).toEqual({ packages: [guide] });
+	const js = { directory: 'components/mas', name: '@genesis/mas', nativeManifest: 'package.json', version: '2.1.0-beta.1',
+		artifacts: [{ name: 'bin', path: 'unbuilt/index.js' }], services: [{ name: 'manager-chat', artifact: 'bin' }],
+		tools: [{ name: 'tui', description: 'Open the manager terminal client.' }] };
+	const path = member(js.directory, { extends: js.nativeManifest, artifacts: js.artifacts, services: js.services, tools: js.tools },
+		{ name: js.name, version: js.version, dependencies: { unavailable: 'workspace:*' }, scripts: { build: 'exit 1' } });
+	members([js.directory, guide.directory]);
+	const inventory = { packages: [js, guide] };
+	expect(JSON.parse(run('copack', 'list', 'genesis'))).toEqual(inventory);
+	expect(await inspectCopack(workspace)).toMatchObject(inventory);
+	writeFileSync(join(path, 'package.json'), '{"name":"@genesis/renamed"}');
+	expect(await inspectCopack(workspace)).toMatchObject({ packages: [{ ...js, name: '@genesis/renamed', version: null }, guide] });
+	expect(readFileSync(join(stateDir, 'node.json'), 'utf8')).toBe(state);
+	expect(cli('copack', 'release', 'genesis', 'bin').err).toContain('copack.json is missing');
+});
+
+test('rejects invalid membership and duplicate directories or package names', () => {
+	member('one', { name: 'same' });
+	member('two', { extends: 'package.json' }, { name: 'same' });
+	for (const [packages, error] of [
+		[null, 'must be a list'],
+		[['missing'], 'copack.json is missing'],
+		[['one', 42], 'packages[1]'],
+		[['one', 'one'], 'Duplicate Copack member directory'],
+		[['one', 'two'], 'Duplicate Copack package name'],
+	] as const) {
+		members(packages);
+		const result = cli('copack', 'list', 'genesis');
+		expect(result.status).toBe(1);
+		expect(result.out).toBe('');
+		expect(result.err).toContain(error);
+	}
+});
+
+test('requires a valid adjacent native manifest and rejects Copack overrides', () => {
+	members(['js']);
+	for (const [manifest, error] of [
+		[{ extends: '../package.json' }, 'extends must be'],
+		[{ extends: 'package.json' }, 'package.json is missing'],
+		[{ extends: 'package.json', name: 'overridden' }, 'name must come from package.json'],
+		[{ extends: 'package.json', dependencies: {} }, 'unknown property "dependencies"'],
+		[{ extends: 'package.json', scripts: {} }, 'unknown property "scripts"'],
+	] as const) {
+		member('js', manifest);
+		expect(cli('copack', 'list', 'genesis').err).toContain(error);
+	}
+	member('js', { extends: 'package.json' }, { version: '1.0.0' });
+	expect(cli('copack', 'list', 'genesis').err).toContain('valid package name');
+});
+
+test('contains membership reads and artifact declarations inside the workspace', () => {
+	const outside = join(root, 'outside');
+	mkdirSync(outside);
+	writeFileSync(join(outside, 'copack.json'), '{"version":1,"name":"outside"}');
+	writeFileSync(join(outside, 'package.json'), '{"name":"outside"}');
+	symlinkSync(outside, join(workspace, 'linked'));
+	for (const path of [outside, '../outside', 'one/../../outside', '.', './one', 'one//child', 'C:\\package', 'C:/package']) {
+		members([path]);
+		expect(cli('copack', 'list', 'genesis').err).toContain('canonical relative path');
+	}
+	members(['linked']);
+	expect(cli('copack', 'list', 'genesis').err).toContain('without symlinks');
+
+	members(['one']);
+	const local = member('one', { name: 'local', artifacts: [{ name: 'out', path: '../outside' }] });
+	expect(cli('copack', 'list', 'genesis').err).toContain('Artifact out path');
+	rmSync(join(local, 'copack.json'));
+	symlinkSync(join(outside, 'copack.json'), join(local, 'copack.json'));
+	expect(cli('copack', 'list', 'genesis').err).toContain('no symlinks');
+	rmSync(join(local, 'copack.json'));
+
+	member('one', { extends: 'package.json' });
+	symlinkSync(join(outside, 'package.json'), join(local, 'package.json'));
+	expect(cli('copack', 'list', 'genesis').err).toContain('no symlinks');
+
+	const config = join(workspace, '.space', 'space.yaml');
+	const outsideConfig = join(outside, 'space.yaml');
+	writeFileSync(outsideConfig, 'version: 1\npackages: []\n');
+	rmSync(config);
+	symlinkSync(outsideConfig, config);
+	expect(cli('copack', 'list', 'genesis').err).toContain('no symlinks');
 });
 
 test('release rejects paths outside the registered workspace, symlinks, and non-file or oversized outputs', () => {

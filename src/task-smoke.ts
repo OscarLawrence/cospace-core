@@ -17,16 +17,20 @@ type Task = { id: string; version: number; status: string; worktree?: string; ca
 	merge?: { candidateId: string; gitReceipt: string; kbReceipt: string; finishedAt: string } };
 type Interview = ReturnType<typeof conversation>;
 const descriptor = 'copack-inspect.capability.json';
-const copack = {
-	version: 1, name: 'smoke.Widget',
+const widget = {
+	version: 1, extends: 'package.json',
 	// These outputs need not exist to inspect their declarations.
 	artifacts: [{ name: 'Web', path: 'unbuilt/widget.bin' }, { name: 'Docs', path: 'unbuilt/docs.zip' }],
 	services: [{ name: 'frontend', artifact: 'Web' }],
 };
+const guide = { version: 1, name: 'smoke-guide', artifacts: [{ name: 'guide', path: 'README.md' }] };
 const expectedInspection = {
-	package: copack.name,
-	artifacts: [{ name: 'Web' }, { name: 'Docs' }],
-	services: copack.services,
+	packages: [
+		{ directory: 'widget', nativeManifest: 'package.json', name: '@smoke/widget', version: '1.0.0',
+			artifacts: widget.artifacts, services: widget.services, tools: [] },
+		{ directory: 'guide', nativeManifest: null, name: guide.name, version: null,
+			artifacts: guide.artifacts, services: [], tools: [] },
+	],
 	status: 'Declarations only. Publication and running status were not checked.',
 };
 
@@ -230,15 +234,20 @@ try {
 	assert.equal(imageUid, uid, 'Use a MAS image built with the host UID (Git task bind mount ownership)');
 	await mkdir(join(workspace, '.space', 'agents'), { recursive: true });
 	await chmod(scratch, 0o711);
-	await Bun.write(join(workspace, '.space/space.yaml'), 'version: 1\nmanager: manager\n');
+	await Bun.write(join(workspace, '.space/space.yaml'), `version: 1\nmanager: manager\n${api ? '' : 'packages: [widget, guide]\n'}`);
 	await Bun.write(join(workspace, '.space/agents/manager.md'), '---\ndescription: Smoke manager\ntools: [delegate]\n---\nRun the smoke workflow.\n');
 	await Bun.write(join(workspace, '.space/agents/builder.md'), '---\ndescription: Smoke builder\ntools: [write-file, run-command]\n---\nMake the smoke edit.\n');
 	await mkdir(join(workspace, '.space/tools'));
 	for (const tool of ['delegate', 'write-file', 'run-command']) {
 		await cp(join(mas, '.space/tools', tool), join(workspace, '.space/tools', tool), { recursive: true });
 	}
-	await Bun.write(join(workspace, '.gitignore'), '/.mas-space/\n');
-	if (!api) await Bun.write(join(workspace, 'copack.json'), JSON.stringify(copack, null, 2) + '\n');
+	await Bun.write(join(workspace, '.gitignore'), '/.mas-space/\n/widget/\n');
+	if (!api) {
+		await Bun.write(join(workspace, 'widget/copack.json'), JSON.stringify(widget));
+		await Bun.write(join(workspace, 'widget/package.json'), JSON.stringify({ name: '@smoke/widget', version: '1.0.0' }));
+		git(join(workspace, 'widget'), 'init');
+		await Bun.write(join(workspace, 'guide/copack.json'), JSON.stringify(guide));
+	}
 	git(workspace, 'init', '-b', 'main');
 	git(workspace, 'add', '.');
 	git(workspace, '-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.test', 'commit', '-m', 'Fixture base');

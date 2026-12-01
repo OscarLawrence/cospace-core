@@ -257,7 +257,7 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string, cap
 				const active = activeCapability();
 				if (!active || activationId !== active.id) conflict('Copack inspector is inactive or its activation changed');
 				try { return await inspectCopack(capability.workspace); }
-				catch { throw new Fault(422, 'Could not read a valid root copack.json'); }
+				catch { throw new Fault(422, 'Could not inspect Copack declarations in the registered workspace'); }
 			}
 		}
 		const [, root, id, action, page, extra] = url.pathname.split('/');

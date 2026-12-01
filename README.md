@@ -55,7 +55,7 @@ bun src/cli.ts capability status genesis
 
 Merge alone does not grant the tool. Activation checks the exact approved and merged candidate, Git and KB merge receipts, and the descriptor's pin to the deployed implementation. A workspace code change cannot self-grant the capability. The operator/manager role boundary is for trusted local operation; manager callers still share one bearer token and the workflow relies on trusted local Git configuration.
 
-Reconnect to the manager and ask it to call `space_copack-inspect` with `{}` (no paths). It reads the registered workspace's current root `copack.json` and returns the package name, artifact names, and service declarations. It does not open declared artifact paths, check publication, or probe running services. Use `bun src/cli.ts capability disable genesis` to revoke access to the tool without reverting the merged descriptor.
+Reconnect to the manager and ask it to call `space_copack-inspect` with `{}` (no paths). The tool returns the registered workspace's current [package inventory](#copack-package-membership) and declared contributions. It does not open declared artifact paths, check publication, or probe running services. Use `bun src/cli.ts capability disable genesis` to revoke access to the tool without reverting the merged descriptor.
 
 Activation is bound to the implementation version and source digest. If an upgrade changes the inspector implementation, it stays inactive until a fresh descriptor for that implementation is drafted, reviewed, and activated.
 
@@ -103,13 +103,36 @@ Try asking the manager to find `mas-guide` and explain how `/reload` works. The 
 
 Register additional workspaces with `space add`. Each needs a valid `.space/space.yaml` and its own non-overlapping checkout. The node runs each space in its own MAS container with its own provider state, network, and KB volume. The node only accepts trusted local workspaces. Stop the foreground gateway with Ctrl+C; use `bun src/cli.ts node down` to stop the containers while retaining their volumes. Restart the gateway after registering a space or changing a publication.
 
-## Copack package membership (design)
+## Copack package membership
 
-A space may contain zero, one, or many Copack packages. In the proposed model, `.space/space.yaml` explicitly lists member directories, and each directory contains its own `copack.json`. A member can be a separate checkout inside the space. Membership is space-local and does not add an entry to the public catalog.
+A space may contain zero, one, or many Copack packages. The optional `packages` field in version 1 `.space/space.yaml` lists up to 100 member directories:
 
-A JavaScript package's `copack.json` overlays the adjacent `package.json`. Identity, version, dependencies, and scripts come from the native manifest; Copack declares the artifacts, services, or tools the package contributes to the space. A custom package declares its identity and contributions directly. Native tools continue to own dependency resolution and builds.
+```yaml
+version: 1
+manager: manager
+packages:
+  - cospace-mas
+  - genesis-guide
+```
 
-Package membership and native-manifest overlays are not implemented yet. The [Genesis runbook](../README.md#copack-packages-inside-a-space) describes the next milestone; the root manifest release workflow below is available today.
+Each entry is a unique, canonical path relative to the registered workspace, with `/` separators and no empty, `.` or `..` segments. A member can be a separate checkout inside the workspace. Each member needs a `copack.json` with `version: 1` and one of:
+
+- `"extends": "package.json"` for a JavaScript package. The adjacent file supplies the package name (including scoped names) and version, when present. Dependencies and scripts stay in `package.json`; Copack neither overrides nor evaluates them.
+- `"name": "genesis-guide"` for a custom package with no native manifest. Custom names use 1–64 ASCII letters, digits, dots, underscores or hyphens, beginning with a letter or digit.
+
+Both kinds may declare the following arrays (each optional, up to 100 entries):
+
+| Field | Entry | Meaning |
+| --- | --- | --- |
+| `artifacts` | `{ "name": "guide", "path": "docs/guide.md" }` | Declares an artifact with a canonical path relative to the member. The file need not exist yet. |
+| `services` | `{ "name": "docs-preview", "artifact": "guide" }` | Associates a service with a declared artifact in the same member. |
+| `tools` | `{ "name": "viewer", "description": "View the guide." }` | Describes a tool in up to 400 characters of plain text. |
+
+Contribution names use the custom-name syntax and must be unique within each array. Unknown Copack manifest properties, duplicate package names, and invalid or unreadable members cause inventory to fail. The inventory reads only the space and package manifests (at most 1 MiB each), using Linux `/proc` and rejecting symlinks along those paths. It does not resolve artifact paths on disk.
+
+Run `bun src/cli.ts copack list SPACE` to print `{ "packages": [...] }` for a registered workspace without starting the node. Entries are in declaration order and include the directory, package name, `nativeManifest` (`"package.json"` or `null`), `version` (`null` when absent), and the three contribution arrays. The [reviewed Genesis inspector](../README.md#copack-demo-review-and-activate-the-inspector) exposes the same inventory with a declaration-only status. When `packages` is omitted, the CLI lists zero members and the inspector falls back to the legacy root `copack.json` if present (returning `package`, artifact names, and services as before). Use `packages: []` for an explicitly empty inventory without fallback.
+
+Membership does not install dependencies, run builds, register tools, start services, or publish anything. The root manifest release workflow below is independent of member declarations.
 
 ## Publish and discover
 

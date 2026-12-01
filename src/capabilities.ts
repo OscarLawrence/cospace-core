@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readCopackInventory } from './copack-inventory';
 import { readCopackManifest } from './copack';
 
 export const capabilityPath = 'copack-inspect.capability.json';
@@ -11,7 +12,7 @@ const name = 'copack-inspect';
 
 export function inspectorDigest() {
 	const hash = createHash('sha256');
-	for (const part of ['capabilities.ts', 'copack.ts', 'copack-manifest.ts']) {
+	for (const part of ['capabilities.ts', 'copack.ts', 'copack-manifest.ts', 'copack-inventory.ts']) {
 		const bytes = readFileSync(new URL(part, import.meta.url));
 		hash.update(`${part}:${bytes.length}:`).update(bytes);
 	}
@@ -72,11 +73,19 @@ export function capabilityStore(dir: string) {
 }
 
 export async function inspectCopack(workspace: string) {
-	const { manifest } = await readCopackManifest(workspace);
+	const status = 'Declarations only. Publication and running status were not checked.';
+	const packages = await readCopackInventory(workspace);
+	if (packages !== undefined) return { packages, status };
+	const root = await readCopackManifest(workspace).catch((error: Error) => {
+		if ((error.cause as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error;
+		return undefined;
+	});
+	if (!root) return { packages: [], status };
+	const { manifest } = root;
 	return {
 		package: manifest.name,
 		artifacts: (manifest.artifacts ?? []).map(({ name }) => ({ name })),
 		services: manifest.services ?? [],
-		status: 'Declarations only. Publication and running status were not checked.',
+		status,
 	};
 }
