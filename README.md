@@ -28,7 +28,7 @@ bun src/cli.ts node start
 For an already registered root, use `space enable-tasks genesis` and restart the node. Use `space auth genesis` to configure the provider and connect the [MAS TUI](#run-a-local-space-with-a-real-provider).
 
 1. Make a plain-language request. The manager clarifies it as needed and creates the structured task. It returns a task ID; `/resume <task-id>` starts a fresh chat with the latest checkpoint. The task record belongs to the space, not to the ACP session.
-2. The manager uses task-scoped KB tools to edit the separate knowledge branch. For Git changes, it can delegate to a specialist with write and commit tools, or the operator can commit the manager's draft in the task worktree, as in Genesis. Have the manager checkpoint progress and propose the committed Git head and exact KB revision. Agents can review and record advisory findings for that candidate.
+2. The manager uses task-scoped KB tools to edit the separate knowledge branch. For a Genesis runbook change, ask the manager to delegate to `docs-builder` in the selected task. The builder can replace one unique passage and commit it in `README.md` or `genesis-guide/README.md`, with no shell tool. For other Git changes, the operator can commit the draft in the task worktree. Have the manager checkpoint progress and propose the committed Git head and exact KB revision, then delegate to `candidate-reviewer` to fetch both diffs and record advisory findings on that candidate.
 3. As the operator, inspect the candidate and both diffs, then approve and merge that candidate ID:
 
    ```sh

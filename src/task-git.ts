@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { capabilityLimit, capabilityPath } from './capabilities';
@@ -8,6 +8,8 @@ const component = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const mainBranch = 'refs/heads/main';
 const genesisTarget = 'refs/cospace/targets/main';
 const reviewLimit = 128 * 1024;
+const markdownLimit = 32 * 1024;
+const documentationPaths = new Set(['README.md', 'genesis-guide/README.md']);
 const gitArgs = ['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.filesRefLockTimeout=1000'];
 // Repository selection comes from cwd, not from a parent Git invocation's environment.
 const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
@@ -218,6 +220,68 @@ export class TaskGit {
 		return bytes;
 	}
 
+	private fileCommit(base: string, path: string, bytes: string, message: string, email: string) {
+		const tmp = mkdtempSync(join(tmpdir(), 'cospace-task-index-'));
+		try {
+			const env = { GIT_INDEX_FILE: join(tmp, 'index'), GIT_AUTHOR_NAME: 'CoSpace', GIT_AUTHOR_EMAIL: email,
+				GIT_COMMITTER_NAME: 'CoSpace', GIT_COMMITTER_EMAIL: email };
+			const blob = git(this.root, ['hash-object', '-w', '--stdin'], bytes);
+			git(this.root, ['read-tree', base], undefined, env);
+			git(this.root, ['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`], undefined, env);
+			const tree = git(this.root, ['write-tree'], undefined, env);
+			if (tree === git(this.root, ['rev-parse', `${base}^{tree}`])) throw new Error('File already matches the task base');
+			return git(this.root, ['-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', base, '-m', message], undefined, env);
+		} finally { rmSync(tmp, { recursive: true, force: true }); }
+	}
+
+	async editDocumentation(taskId: string, base: string, path: string, before: string, after: string) {
+		if (!documentationPaths.has(path)) throw new Error('Markdown path is not approved');
+		const { task, pin } = this.readyTask(taskId);
+		if (pin.base !== base) throw new Error('Documentation edit must use the provisioned Git base');
+		return taskLock(join(task.dir, 'lock'), () => {
+			const head = this.worktreeHead(task);
+			let parent = task.path;
+			const parts = path.split('/');
+			for (const part of parts.slice(0, -1)) {
+				parent = join(parent, part);
+				if (!lstatSync(parent).isDirectory() || lstatSync(join(parent, '.git'), { throwIfNoEntry: false })) {
+					throw new Error('Documentation path crosses a symlink or nested checkout');
+				}
+			}
+			const file = join(task.path, path);
+			const stat = lstatSync(file);
+			if (!stat.isFile() || stat.nlink !== 1 || stat.size > markdownLimit) throw new Error('Expected a bounded, regular Markdown file');
+			const status = git(task.path, ['-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
+			if (status || /(?:^|\0)[a-zS] /.test(git(task.path, ['ls-files', '-v', '-z']))) {
+				throw new Error('Documentation task worktree and index must be clean');
+			}
+			const entry = git(this.root, ['ls-tree', '-z', base, '--', path]);
+			const match = /^100644 blob ([0-9a-f]+)\t[^\0]+\0$/.exec(entry);
+			if (!match || Number(git(this.root, ['cat-file', '-s', match[1]!])) > markdownLimit) {
+				throw new Error('Documentation must be a tracked regular Markdown file at the task base');
+			}
+			const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+			const original = decoder.decode(run(this.root, ['cat-file', 'blob', match[1]!]).bytes);
+			const offset = original.indexOf(before);
+			if (!before || offset < 0 || original.indexOf(before, offset + 1) !== -1) throw new Error('Expected exactly one match in the task base');
+			const updated = original.slice(0, offset) + after + original.slice(offset + before.length);
+			if (updated === original || updated.includes('\0') || Buffer.byteLength(updated) > markdownLimit) throw new Error('Invalid Markdown replacement');
+			const working = decoder.decode(readFileSync(file));
+			if (head !== base) {
+				if (working === updated && git(this.root, ['rev-list', '--parents', '-1', head]) === `${head} ${base}` &&
+					git(this.root, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', base, head]) === `${path}\0` &&
+					git(this.root, ['ls-tree', '-z', head, '--', path]) ===
+						`100644 blob ${git(this.root, ['hash-object', '--stdin'], updated)}\t${path}\0`) return head;
+				throw new Error('Documentation editing requires a fresh task or an exact retry');
+			}
+			if (working !== original) throw new Error('Worktree Markdown does not match the task base');
+			const commit = this.fileCommit(base, path, updated, `Update ${path}`, 'docs@cospace.local');
+			git(task.path, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--no-squash', '--no-stat', commit]);
+			this.verify(taskId, base, commit);
+			return commit;
+		});
+	}
+
 	async draftCapability(taskId: string, base: string, bytes: string) {
 		const { task, pin } = this.readyTask(taskId);
 		if (pin.base !== base) throw new Error('Capability draft must use the provisioned Git base');
@@ -229,21 +293,11 @@ export class TaskGit {
 				if (this.capabilityChange(base, head).bytes === bytes) return head;
 				throw new Error('Capability drafting requires a fresh task or an exact retry');
 			}
-			const tmp = mkdtempSync(join(tmpdir(), 'cospace-capability-'));
-			try {
-				const env = { GIT_INDEX_FILE: join(tmp, 'index'), GIT_AUTHOR_NAME: 'CoSpace', GIT_AUTHOR_EMAIL: 'capabilities@cospace.local',
-					GIT_COMMITTER_NAME: 'CoSpace', GIT_COMMITTER_EMAIL: 'capabilities@cospace.local' };
-				const blob = git(this.root, ['hash-object', '-w', '--stdin'], bytes);
-				git(this.root, ['read-tree', base], undefined, env);
-				git(this.root, ['update-index', '--add', '--cacheinfo', `100644,${blob},${capabilityPath}`], undefined, env);
-				const tree = git(this.root, ['write-tree'], undefined, env);
-				if (tree === git(this.root, ['rev-parse', `${base}^{tree}`])) throw new Error('Capability descriptor already matches main');
-				const candidate = git(this.root, ['-c', 'commit.gpgSign=false', 'commit-tree', tree, '-p', base, '-m', 'Draft CoPack inspector capability'], undefined, env);
-				this.capabilityChange(base, candidate);
-				git(task.path, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--no-squash', '--no-stat', candidate]);
-				this.verify(taskId, base, candidate);
-				return candidate;
-			} finally { rmSync(tmp, { recursive: true, force: true }); }
+			const candidate = this.fileCommit(base, capabilityPath, bytes, 'Draft CoPack inspector capability', 'capabilities@cospace.local');
+			this.capabilityChange(base, candidate);
+			git(task.path, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--no-squash', '--no-stat', candidate]);
+			this.verify(taskId, base, candidate);
+			return candidate;
 		});
 	}
 
@@ -288,7 +342,7 @@ export class TaskGit {
 		const common = realpathSync(git(task.path, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
 		const branch = run(task.path, ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD']);
 		const listed = git(this.root, ['worktree', 'list', '--porcelain', '-z']).split('\0\0');
-		if (root !== realpathSync(task.path) || common !== this.common || branch.out !== `${task.branchRef}\n` ||
+		if (root !== task.path || realpathSync(task.path) !== task.path || common !== this.common || branch.out !== `${task.branchRef}\n` ||
 			!listed.some(row => row.startsWith(`worktree ${task.path}\0`) && row.split('\0').includes(`branch ${task.branchRef}`))) {
 			throw new Error('Git task worktree is not registered on its provisioned branch');
 		}

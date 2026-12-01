@@ -154,6 +154,15 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string, cap
 		const commit = await git.draftCapability(task.id, task.gitBase, bytes).catch(error => conflict(error.message));
 		return { task: taskView(await save(task, { operations: { ...task.operations, [operation]: fingerprint } })), commit };
 	};
+	const editDocumentation = async (task: Task, input: Input) => {
+		const path = text(input, 'path', 100), before = text(input, 'before', 32000), after = input.after;
+		if (typeof after !== 'string' || after.length > 32000 || after.includes('\0')) throw new Fault(400, 'Invalid after');
+		if (task.status !== 'active') conflict('Documentation editing requires an active task');
+		gitCheck(() => git.checkMain(task.gitBase));
+		if (gitCheck(() => git.main()) !== task.gitBase || await mainKB() !== task.kbBase) conflict('Task base has advanced');
+		const commit = await git.editDocumentation(task.id, task.gitBase, path, before, after).catch(error => conflict(error.message));
+		return { commit };
+	};
 	const activate = async (task: Task, candidate: Candidate) => {
 		if (!registry || !implementation) throw new Fault(404, 'Capability activation unavailable');
 		if (task.status !== 'merged' || task.approval?.candidateId !== candidate.id || task.merge?.candidateId !== candidate.id ||
@@ -286,6 +295,11 @@ export function taskHandlers(git: TaskGit, kb: KBCall, managerToken: string, cap
 		} else if (!operator) {
 			if (page === undefined && method === 'POST') {
 				if (action === 'capability-draft') return draft(task, await body(request, ['expectedVersion', 'rationale']));
+				if (action === 'docs-edit') return editDocumentation(task, await body(request, ['path', 'before', 'after']));
+				if (action === 'candidate-evidence') {
+					const candidate = requireCandidate(task, text(await body(request, ['candidateId']), 'candidateId', 200));
+					return { ...await evidence(task, candidate), version: task.version };
+				}
 				const fields = action === 'checkpoint' ? ['summary', 'nextAction', 'blockers', 'evidence'] : action === 'propose' ? ['summary']
 					: action === 'review' ? ['candidateId', 'verdict', 'findings'] : undefined;
 				if (fields && action) return { task: await mutate(task, action, await body(request, ['expectedVersion', ...fields])) };
@@ -328,5 +342,5 @@ if (import.meta.main) {
 	const handlers = taskHandlers(new TaskGit(TASK_WORKSPACE), kbClient(TERMINUS_KB_URL, KB_TASK_TOKEN), MAS_TASK_TOKEN,
 		TASK_CAPABILITY_DIR ? { directory: TASK_CAPABILITY_DIR, workspace: TASK_WORKSPACE } : undefined);
 	Bun.serve({ hostname: '127.0.0.1', port: 3201, fetch: handlers.operator, maxRequestBodySize: 128 * 1024, idleTimeout: 60 });
-	Bun.serve({ hostname: '0.0.0.0', port: 3200, fetch: handlers.manager, maxRequestBodySize: 128 * 1024, idleTimeout: 60 });
+	Bun.serve({ hostname: '0.0.0.0', port: 3200, fetch: handlers.manager, maxRequestBodySize: 256 * 1024, idleTimeout: 60 });
 }

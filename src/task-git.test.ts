@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { TaskGit } from './task-git';
@@ -210,6 +210,50 @@ test('review diff uses exact commit IDs, disables configured helpers, and refuse
 	git(path, 'add', '--', 'large.txt');
 	git(path, 'commit', '-m', 'large review');
 	expect(() => tasks.diff(base, tasks.head('ticket'))).toThrow(/output limit/);
+});
+
+test('documentation edits commit only the selected worktree and reject outside paths and nested checkouts', async () => {
+	const { cwd, tasks } = fixture();
+	mkdirSync(join(cwd, 'genesis-guide'));
+	for (const path of ['README.md', 'genesis-guide/README.md']) writeFileSync(join(cwd, path), 'Original text\n');
+	git(cwd, 'add', '--', 'README.md', 'genesis-guide/README.md');
+	git(cwd, 'commit', '-m', 'Add docs');
+	const base = git(cwd, 'rev-parse', 'HEAD');
+	await tasks.create('selected', base);
+	await tasks.create('other', base);
+	const selected = tasks.worktree('selected'), other = tasks.worktree('other');
+	const nested = join(selected, 'genesis-guide');
+	git(nested, 'init');
+	const edit = (path: string) => tasks.editDocumentation('selected', base, path, 'Original', 'Updated');
+	for (const path of [join(cwd, 'README.md'), join(other, 'README.md'), '../../other/worktree/README.md', 'cospace/README.md']) {
+		await expect(edit(path)).rejects.toThrow('not approved');
+	}
+	await expect(edit('genesis-guide/README.md')).rejects.toThrow('nested checkout');
+	rmSync(join(nested, '.git'), { recursive: true });
+	for (const branch of ['refs/heads/main', 'refs/heads/cospace/tasks/other']) {
+		git(selected, 'symbolic-ref', 'HEAD', branch);
+		await expect(edit('README.md')).rejects.toThrow('not registered on its provisioned branch');
+	}
+	git(selected, 'symbolic-ref', 'HEAD', 'refs/heads/cospace/tasks/selected');
+	rmSync(join(selected, 'README.md'));
+	symlinkSync(join(other, 'README.md'), join(selected, 'README.md'));
+	await expect(edit('README.md')).rejects.toThrow('regular Markdown file');
+	rmSync(join(selected, 'README.md'));
+	git(selected, 'restore', '--', 'README.md');
+	writeFileSync(join(selected, 'file.txt'), 'staged draft');
+	git(selected, 'add', '--', 'file.txt');
+	await expect(edit('README.md')).rejects.toThrow('must be clean');
+	git(selected, 'restore', '--staged', '--worktree', '--', 'file.txt');
+	const candidate = await edit('README.md');
+	expect(await edit('README.md')).toBe(candidate);
+	expect(git(selected, 'diff', '--name-only', base, candidate)).toBe('README.md');
+	expect(git(selected, 'status', '--porcelain')).toBe('');
+	expect(readFileSync(join(selected, 'README.md'), 'utf8')).toBe('Updated text\n');
+	for (const root of [cwd, other]) {
+		expect(git(root, 'rev-parse', 'HEAD')).toBe(base);
+		expect(readFileSync(join(root, 'README.md'), 'utf8')).toBe('Original text\n');
+	}
+	expect(readFileSync(join(nested, 'README.md'), 'utf8')).toBe('Original text\n');
 });
 
 function worker(cwd: string, method: 'create' | 'merge', id: string, base: string, candidate?: string) {
