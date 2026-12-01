@@ -4,16 +4,42 @@ A local CoSpace node runs MAS and a TerminusDB-backed Markdown KB for each regis
 
 ## Status against the Genesis target
 
-**This is a local prototype. Registering a space named `genesis` does not complete the original Genesis milestone.** That milestone is to adopt the actual CoSpace Git root and its existing team in place, then use a live manager to discuss, propose, review and land a real change, with the discussion, exact Git revisions and landing recorded in the durable KB.
+**CoSpace is Genesis.** Register the CoSpace workspace as one space even while MAS, KB, and CoSpace live in separate checkouts. The local task workflow is implemented; adopting the actual root and landing a real change with a live model still needs an operator run.
 
 | Target | What this code actually delivers |
 | --- | --- |
-| Adopt and reopen the actual CoSpace Git root with a portable space identity | Registers an existing `.space/space.yaml` workspace path in a local node registry. The ID survives restarts with that registry. There is no workspace-owned ID, adoption or migration of an older Genesis store, or built-in move/recovery flow. The example below registers the MAS checkout, not the CoSpace root. |
-| Durable, versioned KB for collaboration | Seeds one `home` page and stores operator-authored Markdown in a per-space volume. Reads return the current DB data version. There is no API for reading an old revision or for topics, proposals, approvals, or landing records. No backup/restore command or tested restore procedure. |
-| Live manager helps land a reviewed change | The gateway, MAS, MCP and actual database are exercised by the smoke test using **scripted ACP**, with no provider. The prototype does not enforce the human review/landing workflow or link Git and KB revisions. Live tool selection, citation, and a real reviewed change are unverified. |
+| Adopt and reopen the actual CoSpace Git root with a portable space identity | Registers the Git root and existing `.space/space.yaml` in the local node registry. The ID survives restarts with that registry; there is no workspace-owned ID or migration from older Genesis stores. |
+| Durable, versioned KB for collaboration | The KB stores task records, checkpoints, proposals, advisory reviews, approvals and merge receipts separately from knowledge branches. There is no general historical page-read API or built-in backup/restore command. |
+| Live manager helps land a reviewed change | `bun run smoke:task` uses scripted ACP with real MAS/MCP, Git, TerminusDB and the operator CLI. It verifies fresh-session resume, review of the exact Git/KB pair and persisted merges. Live model behavior is unverified. |
 | Verifiable publication and peer adoption | Pinned Ed25519 identity and a signed current catalog; asset snapshots include SHA-256. Service URLs are links, not managed deployments. There is no release history, Git/KB provenance pair, peer import/pinning workflow, or network-wide discovery. Publication is optional for the original Genesis collaboration milestone. |
 
-The next Genesis acceptance check is to reopen the actual root with its team and KB identity intact, use an approved live provider on one bounded change, and verify that the human-approved candidate, landed Git ref and KB records agree after reopening. The smoke test below is evidence for the infrastructure only.
+## Work on a Genesis task
+
+Run the launcher from this package. The Genesis workspace must be an ordinary Git top-level with `.space/space.yaml`, an initial commit, and `main` checked out. If the outer CoSpace directory is currently just a parent of independent Git checkouts, prepare its root Git repository and team explicitly before registering it. Launcher registration does not initialize Git, import the nested repositories, or modify the team. Only files tracked by the root participate in its task branches.
+
+```sh
+bun src/cli.ts node init
+bun src/cli.ts space add genesis "$GENESIS_ROOT" --tasks
+bun src/cli.ts publish manager genesis manager
+bun src/cli.ts node start
+```
+
+For an already registered root, use `space enable-tasks genesis` and restart the node. Use `space auth genesis` to configure the provider and connect the [MAS TUI](#run-a-local-space-with-a-real-provider).
+
+1. Make a plain-language request. The manager clarifies it as needed and creates the structured task. It returns a task ID; `/resume <task-id>` starts a fresh chat with the latest checkpoint. The task record belongs to the space, not to the ACP session.
+2. The manager delegates Git work in the task's worktree and uses task-scoped KB tools to edit the separate knowledge branch. Have it checkpoint progress and propose the committed Git head and exact KB revision. Agents can review and record advisory findings for that candidate.
+3. As the operator, inspect the candidate and both diffs, then approve and merge that candidate ID:
+
+   ```sh
+   bun src/cli.ts task review genesis "$TASK_ID"
+   bun src/cli.ts task approve genesis "$TASK_ID" "$CANDIDATE_ID"
+   bun src/cli.ts task merge genesis "$TASK_ID" "$CANDIDATE_ID"
+   bun src/cli.ts task status genesis "$TASK_ID"
+   ```
+
+If the merge is interrupted, inspect `task status` and retry `task merge` with the **same candidate ID**. The controller records intent before changing either store and uses receipts to finish a partial merge. Keep tracked `main` clean and update Git and KB main through the workflow while it is enabled. A task whose original base has advanced cannot fast-forward; carry its changes into a successor task on the new base and review that candidate. There is no automatic rebase.
+
+Task-enabled spaces are for a trusted local workspace. The operator approval endpoint is private to the controller container. The Git worktrees share metadata with the root, so shell-capable agents are not sandboxed from Git main or its refs. Assign shell tools only to trusted agents. Back up the registry, the Git repository (including `refs/cospace/`), and the TerminusDB volume before relying on Genesis for real work.
 
 ## Repeatable infrastructure smoke test
 
@@ -24,6 +50,7 @@ bun install --frozen-lockfile
 bun run typecheck
 bun test
 bun run smoke:genesis
+bun run smoke:task
 ```
 
 The smoke test builds the MAS image, or uses a compatible local base via `COSPACE_MAS_IMAGE`, then overlays a scripted ACP executable. It creates a throwaway workspace, registry and Docker project. It discovers the signed catalog, rejects a tokenless manager request, writes a page via the CLI, and uses authenticated WebSocket chat through MAS to call the real `kb-home`, `kb-get`, and `kb-search` MCP handlers against real TerminusDB. It repeats the reads after Compose down/up and checks the same content and data version. It removes its containers, test volumes, and tagged test images. Network access may be needed to pull images and install dependencies; no model credentials or model requests are involved. This does not launch the TUI or verify stock OpenCode or a live provider.

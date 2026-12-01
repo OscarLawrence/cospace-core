@@ -3,15 +3,18 @@ import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from '
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { discover } from './manifest';
 import { startNode } from './node';
-import { compose, startSpaces } from './runtime';
-import { digest, endpoint, home, init, load, nodeId, own, slug, token, writeState, type Publication } from './state';
+import { compose, operateTask, startSpaces } from './runtime';
+import { digest, endpoint, home, init, load, nodeId, own, requireTaskWorkspace, slug, token, writeState, type Publication } from './state';
 import { randomUUID } from 'node:crypto';
 
 const usage = `CoSpace
   cospace node init | id | start [HOST] [PORT] | down
-  cospace space add NAME WORKSPACE | list
+  cospace space add NAME WORKSPACE [--tasks] | list
+  cospace space enable-tasks NAME
   cospace space auth NAME | logs NAME | token NAME
   cospace space page NAME SLUG TITLE < PAGE.md
+  cospace task status SPACE [TASK] | review SPACE TASK
+  cospace task approve SPACE TASK CANDIDATE | merge SPACE TASK CANDIDATE
   cospace publish manager SPACE NAME
   cospace publish service SPACE NAME URL
   cospace publish asset SPACE NAME WORKSPACE_FILE
@@ -50,7 +53,7 @@ async function main(args: string[]) {
 		if (await Bun.file(join(dir, 'compose.json')).exists()) compose(dir, state, ['down']);
 		return;
 	}
-	if (group === 'space' && action === 'add' && values.length === 2) {
+	if (group === 'space' && action === 'add' && (values.length === 2 || (values.length === 3 && three === '--tasks'))) {
 		const name = slug(one);
 		if (own(state.spaces, name)) throw new Error(`Space already registered: ${name}`);
 		const workspace = realpathSync(two!);
@@ -60,9 +63,19 @@ async function main(args: string[]) {
 		const stateRoot = realpathSync(dir);
 		const relState = relative(workspace, stateRoot);
 		if (!isAbsolute(relState) && relState !== '..' && !relState.startsWith('..' + sep)) throw new Error('The workspace must not contain node state');
-		state.spaces[name] = { id: randomUUID(), workspace, kbPassword: token(), token: token(), publications: {} };
+		if (three === '--tasks') requireTaskWorkspace(workspace);
+		state.spaces[name] = { id: randomUUID(), workspace, kbPassword: token(), token: token(), publications: {},
+			...(three === '--tasks' && { tasks: { kbToken: token(), masToken: token() } }) };
 		save();
 		console.log(`${name} ${state.spaces[name]!.id}`);
+		return;
+	}
+	if (group === 'space' && action === 'enable-tasks' && values.length === 1) {
+		const space = requireSpace(one);
+		requireTaskWorkspace(space.workspace);
+		space.tasks ??= { kbToken: token(), masToken: token() };
+		save();
+		console.log(`Tasks enabled for ${one}. Restart the node to apply changes.`);
 		return;
 	}
 	if (group === 'space' && action === 'list' && !values.length) {
@@ -70,7 +83,7 @@ async function main(args: string[]) {
 		return;
 	}
 	if (group === 'space' && action === 'page' && values.length === 3) {
-		requireSpace(one);
+		if (requireSpace(one).tasks) throw new Error('Task-enabled spaces update KB main through reviewed task merges');
 		compose(dir, state, ['exec', '-T', `kb-${one}`, 'bun', '/opt/kb/server.ts', 'put', slug(two), three!]);
 		return;
 	}
@@ -78,7 +91,19 @@ async function main(args: string[]) {
 		const space = requireSpace(one);
 		if (action === 'token') console.log(space.token);
 		if (action === 'auth') compose(dir, state, ['exec', `mas-${one}`, 'opencode', 'auth', 'login']);
-		if (action === 'logs') compose(dir, state, ['logs', `mas-${one}`, `kb-${one}`, `terminus-${one}`]);
+		if (action === 'logs') compose(dir, state, ['logs', `mas-${one}`, `kb-${one}`, `terminus-${one}`, ...(space.tasks ? [`tasks-${one}`] : [])]);
+		return;
+	}
+	if (group === 'task' && (
+		(action === 'status' && (values.length === 1 || values.length === 2)) ||
+		(action === 'review' && values.length === 2) ||
+		((action === 'approve' || action === 'merge') && values.length === 3 && three)
+	)) {
+		const space = requireSpace(one);
+		if (!space.tasks) throw new Error(`Tasks are not enabled for ${one}; run cospace space enable-tasks ${one}`);
+		if (two !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(two)) throw new Error('Invalid task ID');
+		const path = `/tasks${two === undefined ? '' : `/${two}`}${action === 'status' ? '' : `/${action}`}`;
+		operateTask(dir, state, one!, path, three);
 		return;
 	}
 	if (group === 'publish') {

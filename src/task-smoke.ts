@@ -1,0 +1,380 @@
+import assert from 'node:assert/strict';
+import { chmod, cp, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { compose } from './runtime';
+import { load } from './state';
+
+type Input = Record<string, unknown>;
+type Call = [name: string, args: Input];
+type Page = { slug: string; title: string; body: string };
+type Candidate = { id: string; gitBase: string; git: string; kbBase: string; kb: string };
+type Checkpoint = { summary: string; nextAction: string; evidence: string[]; blockers?: string[]; createdAt?: string };
+type Review = { candidateId: string; verdict: string; findings: string[]; createdAt?: string };
+const pageFields = ({ slug, title, body }: Page): Page => ({ slug, title, body });
+type Task = { id: string; version: number; status: string; worktree?: string; candidate?: Candidate;
+	latestCheckpoint?: Checkpoint; latestReview?: Review; approval?: { candidateId: string };
+	merge?: { candidateId: string; gitReceipt: string; kbReceipt: string; finishedAt: string } };
+
+// Copied into a disposable image as an executable. Only the model is scripted:
+// each prompt asks it to call the real MAS stdio MCP server supplied by ACP.
+async function scriptedAcp() {
+	const { createInterface } = await import('node:readline');
+	const { Readable } = await import('node:stream');
+	type Stdio = { name: string; command: string; args: string[]; env?: { name: string; value: string }[] };
+	let sessionId: string, space: Stdio | undefined;
+	const send = (message: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+	async function call(name: string, args: object) {
+		if (!space) throw new Error('Missing space MCP server');
+		const child = Bun.spawn([space.command, ...space.args], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
+			env: { ...process.env, ...Object.fromEntries(space.env?.map(({ name, value }) => [name, value]) ?? []) } });
+		const write = (message: object) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+		const lines = createInterface({ input: Readable.from(child.stdout), crlfDelay: Infinity });
+		const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
+		try {
+			write({ id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'task-smoke', version: '1' } } });
+			for await (const line of lines) {
+				const reply = JSON.parse(line);
+				if (reply.error || reply.result?.isError) throw new Error(`MCP ${name}: ${line}`);
+				if (reply.id === 1) {
+					write({ method: 'notifications/initialized' });
+					write({ id: 2, method: 'tools/call', params: { name, arguments: args } });
+				} else if (reply.id === 2) return JSON.parse(reply.result.content.at(-1).text);
+			}
+			throw new Error(`MCP disconnected during ${name}`);
+		} finally {
+			clearTimeout(timer);
+			lines.close();
+			child.kill('SIGKILL');
+			await child.exited;
+		}
+	}
+	for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+		const { id, method, params } = JSON.parse(line);
+		if (id === undefined) continue;
+		try {
+			let result: object = {};
+			if (method === 'initialize') result = { protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true } };
+			if (method === 'session/new' || method === 'session/load') {
+				sessionId = params.sessionId ?? crypto.randomUUID();
+				space = params.mcpServers.find(({ name }: Stdio) => name === 'space');
+				result = { sessionId };
+			}
+			if (method === 'session/prompt') {
+				const prompt: string = params.prompt[0].text;
+				const scoped = prompt.startsWith('Active task snapshot');
+				const [name, args] = JSON.parse(scoped ? prompt.split('\n\nRequest:\n').at(-1)! : prompt) as Call;
+				const value = await call(name, args);
+				const text = JSON.stringify({ value, snapshot: scoped ? JSON.parse(prompt.split('\n')[1]!) : null, cwd: process.cwd() });
+				send({ method: 'session/update', params: { sessionId: sessionId!, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+				result = { stopReason: 'end_turn' };
+			}
+			send({ id, result });
+		} catch (error) {
+			console.error(String(error));
+			send({ id, error: { code: -32603, message: String(error) } });
+		}
+	}
+}
+
+async function* conversation(url: URL, token: string, resume?: string) {
+	url.protocol = 'ws:';
+	if (resume) url.searchParams.set('sessionId', resume);
+	const socket = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } });
+	type Event = { type: string; sessionId?: string; text?: string; message?: string };
+	const events: Event[] = [];
+	let notify: (() => void) | undefined, text = '', finished = false;
+	const receive = (event: Event) => { events.push(event); notify?.(); };
+	socket.onmessage = ({ data }) => receive(JSON.parse(data));
+	socket.onerror = () => receive({ type: 'error', message: 'Gateway WebSocket error' });
+	socket.onclose = ({ code }) => receive({ type: 'error', message: `Gateway WebSocket closed (${code})` });
+	try {
+		while (true) {
+			if (!events.length) await new Promise<void>((ok, fail) => {
+				const timer = setTimeout(() => fail(new Error('Timed out waiting for MAS chat')), 30_000);
+				notify = () => { clearTimeout(timer); notify = undefined; ok(); };
+			});
+			const event = events.shift()!;
+			if (event.type === 'error') throw new Error(event.message);
+			if (event.type === 'chunk') text += event.text;
+			if (event.type === 'done') finished = true;
+			if (event.type === 'ready') {
+				assert(event.sessionId);
+				const input: string | undefined = yield { sessionId: event.sessionId, answer: finished ? JSON.parse(text) : undefined };
+				if (input === undefined) return;
+				text = '';
+				finished = false;
+				socket.send(JSON.stringify({ question: input }));
+			}
+		}
+	} finally { socket.close(); }
+}
+
+const api = Bun.argv.slice(2).includes('--api');
+assert(Bun.argv.slice(2).every(arg => arg === '--api'), 'Usage: bun run smoke:task [--api]');
+const uid = process.getuid?.(), gid = process.getgid?.();
+assert(uid && gid, 'Run the Docker task smoke as a non-root user so MAS can own the Git workspace');
+const root = resolve(import.meta.dir, '..');
+const mas = resolve(Bun.env.COSPACE_MAS_DIR || join(root, '../cospace-mas'));
+const scratch = await realpath(await mkdtemp(join(tmpdir(), 'cospace-task-smoke-')));
+const dir = join(scratch, 'node'), workspace = join(scratch, 'checkout');
+const supplied = Bun.env.COSPACE_MAS_IMAGE;
+const image = `cospace-task-smoke:${crypto.randomUUID()}`, baseImage = supplied || `${image}-base`;
+const env = { ...Bun.env, COSPACE_HOME: dir, COSPACE_MAS_IMAGE: api ? baseImage : image };
+const built: string[] = [];
+let state: ReturnType<typeof load> | undefined;
+let node: ReturnType<typeof bootNode> | undefined;
+let stage = 'building Docker fixtures';
+let failed = false;
+
+function run(command: string[], { cwd = root, input, failure }: { cwd?: string; input?: string; failure?: RegExp } = {}) {
+	const child = Bun.spawnSync(command, { cwd, env, stdin: input === undefined ? 'ignore' : Buffer.from(input), stdout: 'pipe', stderr: 'pipe', timeout: 240_000 });
+	const stdout = child.stdout.toString(), stderr = child.stderr.toString();
+	const label = command[0] === 'docker' ? command.slice(0, 3).join(' ') : command.slice(0, 4).join(' ');
+	if (failure) {
+		assert.notEqual(child.exitCode, 0, `${label} unexpectedly succeeded`);
+		assert.match(stderr, failure);
+	} else if (child.exitCode !== 0) throw new Error(`${label} exited ${child.exitCode}:\n${stderr}\n${stdout}`);
+	return stdout.trim();
+}
+const cli = (args: string[], options?: { input?: string; failure?: RegExp }) => run([process.execPath, join(root, 'src/cli.ts'), ...args], options);
+const git = (cwd: string, ...args: string[]) => run(['git', ...args], { cwd });
+const operator = <T>(action: string, ...args: string[]) => JSON.parse(cli(['task', action, 'smoke', ...args])) as T;
+const taskStatus = (id: string) => operator<{ task: Task }>('status', id).task;
+
+function bootNode() {
+	const proc = Bun.spawn([process.execPath, join(root, 'src/cli.ts'), 'node', 'start', '127.0.0.1', '0'], { cwd: root, env, stdout: 'pipe', stderr: 'inherit' });
+	const address = new Promise<URL>((ok, fail) => {
+		const timer = setTimeout(() => fail(new Error('Timed out launching the CoSpace node')), 120_000);
+		void (async () => {
+			const { createInterface } = await import('node:readline');
+			const { Readable } = await import('node:stream');
+			for await (const line of createInterface({ input: Readable.from(proc.stdout), crlfDelay: Infinity })) {
+				const match = /listening at (http:\/\/127\.0\.0\.1:\d+\/?)/.exec(line);
+				if (match) { clearTimeout(timer); ok(new URL(match[1]!)); }
+				else console.log(line);
+			}
+			throw new Error(`CoSpace launcher exited (${await proc.exited})`);
+		})().catch(error => { clearTimeout(timer); fail(error); });
+	});
+	return { address, async stop() { proc.kill(); await proc.exited; } };
+}
+
+// Service-side diagnostic reads/manager calls; neither port needs host publication.
+const requestScript = `
+const [url, method, json, manager] = Bun.argv.slice(1);
+const response = await fetch(url, { method, signal: AbortSignal.timeout(20000),
+  headers: { ...(manager && { authorization: 'Bearer ' + Bun.env.MAS_TASK_TOKEN }), 'content-type': 'application/json' },
+  body: json || undefined });
+console.log(JSON.stringify({ status: response.status, data: await response.json() }));`;
+function service<T>(path: string, method = 'GET', body?: Input, options: { kb?: boolean; status?: number } = {}) {
+	const { kb, status = 200 } = options;
+	const output = compose(dir, state!, ['exec', '-T', kb ? 'kb-smoke' : 'tasks-smoke', 'bun', '-e', requestScript, '--',
+		`http://127.0.0.1:${kb ? 3100 : 3200}${path}`, method, body ? JSON.stringify(body) : '', ...(kb ? [] : ['manager'])], 'pipe');
+	const reply = JSON.parse(output!);
+	assert.equal(reply.status, status, `${method} ${path}: ${JSON.stringify(reply.data)}`);
+	return reply.data as T;
+}
+
+try {
+	if (!supplied) {
+		run(['docker', 'build', '-t', baseImage, '--build-arg', `DEV_UID=${uid}`, '--build-arg', `DEV_GID=${gid}`, mas]);
+		built.push(baseImage);
+	}
+	if (!api) {
+		const context = join(scratch, 'image');
+		await mkdir(context);
+		await Bun.write(join(context, 'opencode.ts'), `#!/usr/bin/env bun\nawait (${scriptedAcp.toString()})();\n`);
+		await Bun.write(join(context, 'Dockerfile'), Bun.file(join(root, 'fixtures/genesis/Dockerfile')));
+		run(['docker', 'build', '-t', image, '--build-arg', `MAS_IMAGE=${baseImage}`, context]);
+		built.push(image);
+	}
+	const imageUid = Number(run(['docker', 'run', '--rm', '--entrypoint', 'id', baseImage, '-u']));
+	assert.equal(imageUid, uid, 'Use a MAS image built with the host UID (Git task bind mount ownership)');
+	await mkdir(join(workspace, '.space', 'agents'), { recursive: true });
+	await chmod(scratch, 0o711);
+	await Bun.write(join(workspace, '.space/space.yaml'), 'version: 1\nmanager: manager\n');
+	await Bun.write(join(workspace, '.space/agents/manager.md'), '---\ndescription: Smoke manager\ntools: [delegate]\n---\nRun the smoke workflow.\n');
+	await Bun.write(join(workspace, '.space/agents/builder.md'), '---\ndescription: Smoke builder\ntools: [write-file, run-command]\n---\nMake the smoke edit.\n');
+	await mkdir(join(workspace, '.space/tools'));
+	for (const tool of ['delegate', 'write-file', 'run-command']) {
+		await cp(join(mas, '.space/tools', tool), join(workspace, '.space/tools', tool), { recursive: true });
+	}
+	await Bun.write(join(workspace, '.gitignore'), '/.mas-space/\n');
+	git(workspace, 'init', '-b', 'main');
+	git(workspace, 'add', '.');
+	git(workspace, '-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.test', 'commit', '-m', 'Fixture base');
+	const base = git(workspace, 'rev-parse', 'HEAD');
+	cli(['node', 'init']);
+	cli(['space', 'add', 'smoke', workspace, '--tasks']);
+	cli(['publish', 'manager', 'smoke', 'manager']);
+	state = load(dir);
+	const token = state.spaces.smoke!.token;
+	const startChat = async (resume?: string) => conversation(new URL('/spaces/smoke/manager/chat', await node!.address), token, resume);
+	const marker = `task smoke ${crypto.randomUUID()}`;
+	const page: Page = { slug: 'task-runbook', title: 'Task smoke runbook', body: `KB ${marker}\n` };
+	const file = 'task-smoke.txt', contents = `Git ${marker}\n`;
+	const create = { requestKey: marker, title: 'Task smoke', goal: 'Land isolated Git and KB edits', acceptanceCriteria: ['Both edits land together after approval'] };
+	const checkpoint = { summary: 'Both branch edits committed', nextAction: 'Propose exact branch heads', evidence: [file, page.slug] };
+	const summary = 'Review the task smoke Git and KB changes';
+	const commit = ['git add --', file, '&& git -c user.name=Smoke -c user.email=smoke@example.test commit -m smoke-edit'].join(' ');
+	const mainPage = (status = 200) => service<{ page: Page; revision: string }>(`/pages/${page.slug}`, 'GET', undefined, { kb: true, status });
+
+	stage = 'launching task-enabled CoSpace CLI and Docker services';
+	node = bootNode();
+	await node.address;
+	assert.deepEqual(operator<{ tasks: Task[] }>('status').tasks, []);
+	let id: string, candidate: Candidate, review: Review;
+	stage = `creating, editing, checkpointing and proposing via ${api ? 'manager HTTP API' : 'MAS MCP'}`;
+	if (api) {
+		const task = service<{ task: Task }>('/tasks', 'POST', create).task;
+		id = task.id;
+		assert.equal(task.status, 'active');
+		assert(task.worktree);
+		await Bun.write(join(task.worktree, file), contents);
+		git(task.worktree, 'add', '--', file);
+		git(task.worktree, '-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.test', 'commit', '-m', 'smoke-edit');
+		const path = `/tasks/${id}`, revision = service<{ revision: string }>(`${path}/branch`).revision;
+		service(`${path}/pages/${page.slug}`, 'PUT', { title: page.title, body: page.body, expectedRevision: revision });
+		assert.deepEqual(pageFields(service<{ page: Page }>(`${path}/pages/${page.slug}`).page), page);
+		const saved = service<{ task: Task }>(`${path}/checkpoint`, 'POST', { ...checkpoint, expectedVersion: task.version }).task;
+		const current = service<{ task: Task }>(path).task;
+		assert.deepEqual(current.latestCheckpoint, saved.latestCheckpoint);
+		const proposed = service<{ task: Task }>(`${path}/propose`, 'POST', { expectedVersion: current.version, summary }).task;
+		candidate = proposed.candidate!;
+		review = { candidateId: candidate.id, verdict: 'pass', findings: ['Both branch changes are ready for human review'] };
+		service(`${path}/review`, 'POST', { ...review, expectedVersion: proposed.version });
+	} else {
+		const chat = await startChat();
+		const turn = async <T>(session: typeof chat, name: string, args: Input = {}) => {
+			const { value } = await session.next(JSON.stringify([name, args]));
+			assert(value?.answer, `No reply to ${name}`);
+			return value.answer as { value: T; snapshot: Partial<Task> | null; cwd: string };
+		};
+		try {
+			const initial = (await chat.next()).value!.sessionId;
+			const created = await turn<{ task: Task }>(chat, 'task-create', create);
+			assert.equal(created.snapshot, null);
+			const task = created.value.task;
+			id = task.id;
+			assert.equal(task.status, 'active');
+			const selected = (await chat.next(`/resume ${id}`)).value!;
+			assert.notEqual(selected.sessionId, initial);
+			assert.equal(selected.answer, undefined, '/resume must open a new chat without a model turn');
+			const delegate = async <T>(name: string, args: Input) => {
+				const { value } = await turn<{ response: string }>(chat, 'delegate', { agentId: 'builder', task: JSON.stringify([name, args]) });
+				return JSON.parse(value.response) as { cwd: string; value: T };
+			};
+			const edit = await delegate<{ path: string }>('write-file', { path: file, content: contents });
+			assert.equal(edit.value.path, file);
+			assert.equal(edit.cwd, join(workspace, '.git', 'cospace', 'tasks', id, 'worktree'));
+			assert.equal((await delegate<{ exitCode: number }>('run-command', { command: commit })).value.exitCode, 0);
+			const { revision } = (await turn<{ revision: string }>(chat, 'task-knowledge-status')).value;
+			await turn(chat, 'task-knowledge-put', { ...page, expectedRevision: revision });
+			assert.deepEqual((await turn<{ page: Page }>(chat, 'task-knowledge-get', { slug: page.slug })).value.page, page);
+			const saved = await turn<{ task: Task }>(chat, 'task-checkpoint', { taskId: id, expectedVersion: task.version, ...checkpoint });
+			const reconnect = await startChat(selected.sessionId);
+			try {
+				await chat.return(undefined);
+				assert.equal((await reconnect.next()).value!.sessionId, selected.sessionId);
+				const fresh = (await reconnect.next(`/resume ${id}`)).value!;
+				assert.notEqual(fresh.sessionId, selected.sessionId);
+				const loaded = await turn<{ task: Task }>(reconnect, 'task-get', { taskId: id });
+				assert.equal(loaded.snapshot?.id, id);
+				assert.equal(loaded.snapshot?.latestCheckpoint?.nextAction, checkpoint.nextAction);
+				assert.equal(loaded.value.task.version, saved.value.task.version);
+				const proposed = (await turn<{ task: Task }>(reconnect, 'task-propose', { taskId: id, expectedVersion: loaded.value.task.version, summary })).value.task;
+				candidate = proposed.candidate!;
+				review = { candidateId: candidate.id, verdict: 'pass', findings: ['Both branch changes are ready for human review'] };
+				await turn(reconnect, 'task-review', { taskId: id, expectedVersion: proposed.version, ...review });
+			} finally { await reconnect.return(undefined); }
+		} finally { await chat.return(undefined); }
+	}
+
+	stage = 'checking branch isolation, advisory review and both operator diffs';
+	const proposed = taskStatus(id);
+	assert.equal(proposed.status, 'proposed');
+	assert.equal(proposed.approval, undefined);
+	assert(proposed.latestCheckpoint?.createdAt);
+	assert(proposed.latestReview?.createdAt);
+	assert.deepEqual(proposed.latestCheckpoint, { ...checkpoint, blockers: [], createdAt: proposed.latestCheckpoint.createdAt });
+	assert.deepEqual(proposed.latestReview, { ...review, createdAt: proposed.latestReview.createdAt });
+	assert.equal(candidate.gitBase, base);
+	assert.notEqual(candidate.kbBase, candidate.kb);
+	assert.equal(git(workspace, 'rev-parse', `refs/heads/cospace/tasks/${id}`), candidate.git);
+	assert.equal(git(workspace, 'show', `${candidate.git}:${file}`), contents.trimEnd());
+	assert.equal(git(workspace, 'rev-parse', 'refs/heads/main'), base);
+	assert.equal(await Bun.file(join(workspace, file)).exists(), false);
+	mainPage(404);
+	const evidence = operator<{ candidate: Candidate; gitPatch: string; kbChanges: unknown[]; reviews: Review[] }>('review', id);
+	assert.deepEqual(evidence.candidate, proposed.candidate);
+	assert.equal(evidence.candidate.id, candidate.id);
+	assert(evidence.gitPatch.includes(`+++ b/${file}\n`));
+	assert(evidence.gitPatch.includes(`+${contents}`));
+	assert.deepEqual(evidence.kbChanges, [{ slug: page.slug, before: null, after: page }]);
+	assert.deepEqual(evidence.reviews, [proposed.latestReview]);
+
+	stage = 'checking exact operator approval and integration';
+	const wrong = candidate.id.replace(/^./, c => c === '0' ? '1' : '0');
+	cli(['task', 'merge', 'smoke', id, candidate.id], { failure: /HTTP 409.*approval/i });
+	cli(['task', 'approve', 'smoke', id, wrong], { failure: /HTTP 409.*does not match/i });
+	assert.deepEqual(taskStatus(id), proposed);
+	const approved = operator<{ task: Task }>('approve', id, candidate.id).task;
+	assert.equal(approved.status, 'approved');
+	assert.equal(approved.approval?.candidateId, candidate.id);
+	cli(['task', 'merge', 'smoke', id, wrong], { failure: /HTTP 409.*does not match/i });
+	assert.equal(git(workspace, 'rev-parse', 'HEAD'), base);
+	mainPage(404);
+	const merged = operator<{ task: Task }>('merge', id, candidate.id).task;
+	assert.equal(merged.status, 'merged');
+	assert.equal(merged.merge?.candidateId, candidate.id);
+	assert.equal(merged.merge?.gitReceipt, candidate.git);
+	assert.equal(merged.merge?.kbReceipt, candidate.kb);
+	assert(merged.merge?.finishedAt);
+	const verifyMain = async () => {
+		assert.equal(git(workspace, 'symbolic-ref', 'HEAD'), 'refs/heads/main');
+		assert.equal(git(workspace, 'rev-parse', 'HEAD'), candidate.git);
+		assert.equal(git(workspace, 'rev-parse', 'refs/cospace/targets/main'), candidate.git);
+		assert.equal(await Bun.file(join(workspace, file)).text(), contents);
+	const landed = mainPage();
+	assert.deepEqual(pageFields(landed.page), page);
+		assert.equal(landed.revision, candidate.kb);
+	};
+	await verifyMain();
+	assert.deepEqual(operator<{ task: Task }>('merge', id, candidate.id).task, merged);
+	await verifyMain();
+	stage = 'verifying receipts and main state survive CLI down/up';
+	await node.stop();
+	node = undefined;
+	cli(['node', 'down']);
+	node = bootNode();
+	await node.address;
+	assert.deepEqual(taskStatus(id), merged);
+	await verifyMain();
+	assert.deepEqual(operator<{ task: Task }>('merge', id, candidate.id).task, merged);
+	await verifyMain();
+} catch (error) {
+	failed = true;
+	console.error(`Task Docker smoke failed while ${stage}`);
+	if (state && await Bun.file(join(dir, 'compose.json')).exists()) {
+		try { compose(dir, state, ['logs', '--tail', '30']); } catch (logsError) { console.error(logsError); }
+	}
+	throw error;
+} finally {
+	const cleanupErrors: unknown[] = [];
+	const cleanup = async (label: string, action: () => unknown) => {
+		try { await action(); }
+		catch (error) { cleanupErrors.push(error); console.error(`Task Docker smoke cleanup failed (${label}):`, error); }
+	};
+	await cleanup('stop launcher', () => node?.stop());
+	await cleanup('remove Compose project and volumes', async () => {
+		if (state && await Bun.file(join(dir, 'compose.json')).exists()) compose(dir, state, ['down', '-v', '--remove-orphans']);
+	});
+	for (const tag of built.reverse()) await cleanup(`remove ${tag}`, () => run(['docker', 'image', 'rm', tag]));
+	await cleanup('remove disposable workspace', () => rm(scratch, { recursive: true, force: true }));
+	if (cleanupErrors.length && !failed) throw new AggregateError(cleanupErrors, 'Task Docker smoke cleanup failed');
+}
+
+console.log(api
+	? 'Task Docker API diagnostic passed: manager HTTP, operator CLI, Git and TerminusDB. MAS started; ACP/MCP and /resume were not exercised.'
+	: 'Task Docker smoke passed: gateway → MAS → scripted ACP → real MCP, fresh /resume, Git/KB branch edits, operator CLI, exact retry and down/up persistence.');
